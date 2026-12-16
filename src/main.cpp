@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include "esp_camera.h"
+#include "img_converters.h"
 #include "esp_http_server.h"
 #include "esp_timer.h"
 
@@ -35,6 +36,18 @@ const char *WIFI_PASS = "CrzxaExe3";
 
 static httpd_handle_t stream_httpd = NULL;
 static httpd_handle_t camera_httpd = NULL;
+
+// Ambil nilai grayscale (0-255) dari frame RGB565.
+// shortcut: konversi per-piksel saat dibutuhkan (tanpa buffer grayscale terpisah), cukup untuk QQVGA.
+static inline uint8_t pixel_gray(const camera_fb_t *fb, size_t x, size_t y)
+{
+  size_t i = (y * fb->width + x) * 2;
+  uint16_t p = ((uint16_t)fb->buf[i] << 8) | fb->buf[i + 1];
+  uint8_t r = ((p >> 11) & 0x1F) * 255 / 31;
+  uint8_t g = ((p >> 5) & 0x3F) * 255 / 63;
+  uint8_t b = (p & 0x1F) * 255 / 31;
+  return (uint8_t)((r * 30 + g * 59 + b * 11) / 100);
+}
 
 // Halaman web sederhana untuk menampilkan stream
 static const char INDEX_HTML[] PROGMEM = R"rawliteral(
@@ -94,12 +107,22 @@ static esp_err_t jpg_handler(httpd_req_t *req)
     return ESP_FAIL;
   }
 
+  uint8_t *jpg_buf = NULL;
+  size_t jpg_len = 0;
+  bool converted = frame2jpg(fb, 12, &jpg_buf, &jpg_len);
+  esp_camera_fb_return(fb);
+  if (!converted)
+  {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
   httpd_resp_set_type(req, "image/jpeg");
   httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.jpg");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
-  esp_err_t res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
-  esp_camera_fb_return(fb);
+  esp_err_t res = httpd_resp_send(req, (const char *)jpg_buf, jpg_len);
+  free(jpg_buf);
   return res;
 }
 
@@ -127,20 +150,22 @@ static esp_err_t stream_handler(httpd_req_t *req)
     if (!fb)
     {
       Serial.println("Camera capture failed");
-      res = ESP_FAIL;
-      break;
-    }
-
-    if (fb->format != PIXFORMAT_JPEG)
-    {
-      // Pastikan frame JPEG; jika bukan, buang frame ini.
-      esp_camera_fb_return(fb);
-      fb = NULL;
-      Serial.println("Non-JPEG frame, skipping");
+      vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
 
-    size_t hlen = snprintf(part_buf, sizeof(part_buf), STREAM_PART, fb->len);
+    uint8_t *jpg_buf = NULL;
+    size_t jpg_len = 0;
+    bool converted = frame2jpg(fb, 12, &jpg_buf, &jpg_len);
+    esp_camera_fb_return(fb);
+    fb = NULL;
+    if (!converted)
+    {
+      Serial.println("JPEG conversion failed");
+      continue;
+    }
+
+    size_t hlen = snprintf(part_buf, sizeof(part_buf), STREAM_PART, jpg_len);
     res = httpd_resp_send_chunk(req, STREAM_BOUNDARY, strlen(STREAM_BOUNDARY));
     if (res == ESP_OK)
     {
@@ -148,11 +173,10 @@ static esp_err_t stream_handler(httpd_req_t *req)
     }
     if (res == ESP_OK)
     {
-      res = httpd_resp_send_chunk(req, (const char *)fb->buf, fb->len);
+      res = httpd_resp_send_chunk(req, (const char *)jpg_buf, jpg_len);
     }
 
-    esp_camera_fb_return(fb);
-    fb = NULL;
+    free(jpg_buf);
 
     if (res != ESP_OK)
     {
@@ -249,7 +273,9 @@ static bool initCamera()
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
   config.xclk_freq_hz = 20000000;
-  config.pixel_format = PIXFORMAT_JPEG;
+  // RGB565: frame mentah (matriks piksel) supaya bisa diproses untuk /count.
+  // Stream/JPG dikonversi ke JPEG saat dikirim.
+  config.pixel_format = PIXFORMAT_RGB565;
   config.grab_mode = CAMERA_GRAB_LATEST;
 
   if (psramFound())
@@ -257,7 +283,7 @@ static bool initCamera()
     // Preset ringan: prioritas bandwidth/CPU rendah dan stream lebih lancar.
     // Urutan resolusi (ringan -> berat): QQVGA(160x120) < QVGA(320x240) < VGA(640x480)
     config.frame_size = FRAMESIZE_QQVGA; // 160x120, paling ringan. Ganti ke QVGA jika terlalu kecil.
-    config.jpeg_quality = 28;            // 0-63 (lebih besar = file lebih kecil/lebih ringan, kualitas turun)
+    config.jpeg_quality = 12;            // kualitas konversi JPEG (frame2jpg), 0-63 lebih kecil = lebih bagus
     config.fb_count = 1;                 // 1 buffer = lebih hemat RAM; ubah ke 2 jika ingin lebih smooth
     config.fb_location = CAMERA_FB_IN_PSRAM;
     config.grab_mode = CAMERA_GRAB_LATEST;
@@ -265,7 +291,7 @@ static bool initCamera()
   else
   {
     config.frame_size = FRAMESIZE_QQVGA; // paling ringan untuk board tanpa PSRAM
-    config.jpeg_quality = 35;            // kompresi lebih tinggi agar lebih ringan
+    config.jpeg_quality = 20;            // kompresi lebih tinggi agar lebih ringan
     config.fb_count = 1;
     config.fb_location = CAMERA_FB_IN_DRAM;
     config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
