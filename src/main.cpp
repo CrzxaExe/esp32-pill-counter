@@ -9,8 +9,10 @@
 // WiFi credentials
 // ===========================
 // Ganti dengan SSID dan password WiFi Anda
-const char *WIFI_SSID = "Crzx";
-const char *WIFI_PASS = "CrzxaExe3";
+const char *WIFI_SSID = "TATA";
+const char *WIFI_PASS = "Rahasia1234.";
+// const char *WIFI_SSID = "Crzx";
+// const char *WIFI_PASS = "CrzxaExe3";
 
 // ===========================
 // Camera pin definition (ESP32-S3 CAM / Freenove ESP32-S3 WROOM style)
@@ -37,6 +39,16 @@ const char *WIFI_PASS = "CrzxaExe3";
 static httpd_handle_t stream_httpd = NULL;
 static httpd_handle_t camera_httpd = NULL;
 
+// ====== Tuning hitung pil (/count) ======
+static const int ROI_X = 8;       // batas kiri tray (piksel), dari 0
+static const int ROI_Y = 8;       // batas atas tray
+static const int ROI_W = 144;     // lebar ROI (0 = sampai tepi frame)
+static const int ROI_H = 104;     // tinggi ROI (0 = sampai tepi frame)
+static const uint8_t THRESH = 160; // ambang 0-255
+static const bool FG_LIGHT = true;  // true: pil lebih terang dari tray. false: pil lebih gelap.
+static const int MIN_AREA = 15;    // luas minimum blob (piksel) agar dihitung
+static const int MAX_AREA = 4000;  // luas maksimum blob (piksel)
+
 // Ambil nilai grayscale (0-255) dari frame RGB565.
 // shortcut: konversi per-piksel saat dibutuhkan (tanpa buffer grayscale terpisah), cukup untuk QQVGA.
 static inline uint8_t pixel_gray(const camera_fb_t *fb, size_t x, size_t y)
@@ -47,6 +59,88 @@ static inline uint8_t pixel_gray(const camera_fb_t *fb, size_t x, size_t y)
   uint8_t g = ((p >> 5) & 0x3F) * 255 / 63;
   uint8_t b = (p & 0x1F) * 255 / 31;
   return (uint8_t)((r * 30 + g * 59 + b * 11) / 100);
+}
+
+static int count_pills(const camera_fb_t *fb)
+{
+  int x0 = ROI_X;
+  int y0 = ROI_Y;
+  int w = (ROI_W > 0) ? ROI_W : ((int)fb->width - x0);
+  int h = (ROI_H > 0) ? ROI_H : ((int)fb->height - y0);
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x0 + w > (int)fb->width) w = (int)fb->width - x0;
+  if (y0 + h > (int)fb->height) h = (int)fb->height - y0;
+  if (w <= 0 || h <= 0) return -1;
+
+  int total = w * h;
+  uint8_t *vis = (uint8_t *)calloc((total + 7) / 8, 1);
+  uint16_t *stack = (uint16_t *)malloc(total * sizeof(uint16_t)); // cukup untuk QQVGA (max 19200)
+  if (!vis || !stack)
+  {
+    free(vis);
+    free(stack);
+    Serial.println("count_pills: out of memory");
+    return -1;
+  }
+
+  int count = 0;
+  for (int y = 0; y < h; y++)
+  {
+    for (int x = 0; x < w; x++)
+    {
+      int idx = y * w + x;
+      if (vis[idx >> 3] & (1 << (idx & 7))) continue;
+
+      uint8_t g = pixel_gray(fb, x0 + x, y0 + y);
+      bool fg = FG_LIGHT ? (g >= THRESH) : (g <= THRESH);
+      if (!fg) continue;
+
+      // Flood-fill (4-neighborhood) untuk hitung luas blob.
+      int area = 0;
+      int sp = 0;
+      stack[sp++] = idx;
+      vis[idx >> 3] |= (1 << (idx & 7));
+      while (sp > 0)
+      {
+        int cur = stack[--sp];
+        area++;
+        int cx = cur % w;
+        int cy = cur / w;
+        const int dx[4] = {1, -1, 0, 0};
+        const int dy[4] = {0, 0, 1, -1};
+        for (int k = 0; k < 4; k++)
+        {
+          int nx = cx + dx[k];
+          int ny = cy + dy[k];
+          if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+          int nidx = ny * w + nx;
+          if (vis[nidx >> 3] & (1 << (nidx & 7))) continue;
+          uint8_t ng = pixel_gray(fb, x0 + nx, y0 + ny);
+          bool nfg = FG_LIGHT ? (ng >= THRESH) : (ng <= THRESH);
+          if (!nfg) continue;
+          vis[nidx >> 3] |= (1 << (nidx & 7));
+          stack[sp++] = nidx;
+        }
+      }
+
+      if (area >= MIN_AREA && area <= MAX_AREA)
+      {
+        count++;
+        Serial.printf("blob: area=%d start=(%d,%d)\n", area, x0 + x, y0 + y);
+      }
+      else
+      {
+        // skip blob = blob terdeteksi tapi tidak dihitung (area di luar MIN_AREA..MAX_AREA, biasanya noise/background).
+        Serial.printf("skip blob: area=%d\n", area);
+      }
+    }
+  }
+
+  free(vis);
+  free(stack);
+  Serial.printf("count=%d\n", count);
+  return count;
 }
 
 // Halaman web sederhana untuk menampilkan stream
@@ -61,22 +155,33 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     body { font-family: Arial, sans-serif; background: #111; color: #eee; margin: 0; padding: 24px; text-align: center; }
     h1 { margin: 0 0 16px; font-size: 24px; }
     .card { display: inline-block; background: #1c1c1c; padding: 16px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.4); max-width: 100%; }
+    .frame { position: relative; display: inline-block; line-height: 0; }
     img { max-width: 100%; height: auto; border-radius: 6px; background: #000; display: block; min-width: 320px; min-height: 240px; }
+    /* ROI overlay: sesuaikan dengan ROI_X/Y/W/H di firmware (frame 160x120). */
+    .roi { position: absolute; left: 5%; top: 6.6667%; width: 90%; height: 86.6667%; border: 2px solid #00ff5a; box-sizing: border-box; pointer-events: none; }
+    .roi-label { position: absolute; left: 4px; top: 2px; color: #00ff5a; font-size: 12px; line-height: 1; }
     .actions { margin-top: 12px; }
     button, a.btn { display: inline-block; margin: 4px; padding: 10px 16px; border: 0; border-radius: 6px; background: #2d7dff; color: #fff; text-decoration: none; cursor: pointer; font-size: 14px; }
     button:hover, a.btn:hover { background: #1f66d1; }
+    .result { margin-top: 12px; font-size: 18px; }
+    .result strong { font-size: 28px; color: #00ff5a; }
     .note { margin-top: 12px; color: #aaa; font-size: 13px; }
   </style>
 </head>
 <body>
   <h1>ESP32-S3 Camera</h1>
   <div class="card">
-    <img id="stream" src="" alt="Camera stream">
+    <div class="frame">
+      <img id="stream" src="" alt="Camera stream">
+      <div class="roi"><span class="roi-label">ROI</span></div>
+    </div>
     <div class="actions">
       <button id="refreshBtn">Refresh Stream</button>
       <a class="btn" href="/jpg" target="_blank">Ambil Foto (JPG)</a>
+      <button id="countBtn">Hitung</button>
     </div>
-    <div class="note">Jika gambar tidak muncul, pastikan mapping pin kamera sudah sesuai dengan modul Anda.</div>
+    <div class="result">Jumlah pil: <strong id="count">-</strong></div>
+    <div class="note">Garis hijau = area ROI hitung pil. Jika gambar tidak muncul, pastikan mapping pin kamera sesuai modul.</div>
   </div>
   <script>
     // Stream dijalankan di port 81 agar halaman utama tetap responsif.
@@ -85,6 +190,16 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     img.src = streamUrl;
     document.getElementById('refreshBtn').addEventListener('click', function () {
       img.src = streamUrl + '?ts=' + Date.now();
+    });
+    document.getElementById('countBtn').addEventListener('click', async function () {
+      const el = document.getElementById('count');
+      el.textContent = '...';
+      try {
+        const n = await fetch('/count').then(r => r.text());
+        el.textContent = n;
+      } catch (e) {
+        el.textContent = 'err';
+      }
     });
   </script>
 </body>
@@ -124,6 +239,27 @@ static esp_err_t jpg_handler(httpd_req_t *req)
   esp_err_t res = httpd_resp_send(req, (const char *)jpg_buf, jpg_len);
   free(jpg_buf);
   return res;
+}
+
+static esp_err_t count_handler(httpd_req_t *req)
+{
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb)
+  {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  int n = count_pills(fb);
+  esp_camera_fb_return(fb);
+
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%d", n);
+
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
 }
 
 static esp_err_t stream_handler(httpd_req_t *req)
@@ -211,6 +347,12 @@ static void startCameraServer()
       .handler = jpg_handler,
       .user_ctx = NULL};
 
+  httpd_uri_t count_uri = {
+      .uri = "/count",
+      .method = HTTP_GET,
+      .handler = count_handler,
+      .user_ctx = NULL};
+
   httpd_uri_t stream_uri = {
       .uri = "/stream",
       .method = HTTP_GET,
@@ -222,6 +364,7 @@ static void startCameraServer()
   {
     httpd_register_uri_handler(camera_httpd, &index_uri);
     httpd_register_uri_handler(camera_httpd, &jpg_uri);
+    httpd_register_uri_handler(camera_httpd, &count_uri);
   }
   else
   {
@@ -382,6 +525,9 @@ void setup()
   Serial.print("Snapshot JPG: http://");
   Serial.print(WiFi.localIP());
   Serial.println("/jpg");
+  Serial.print("Hitung pil: http://");
+  Serial.print(WiFi.localIP());
+  Serial.println("/count");
 }
 
 void loop()
