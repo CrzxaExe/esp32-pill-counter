@@ -9,10 +9,8 @@
 // WiFi credentials
 // ===========================
 // Ganti dengan SSID dan password WiFi Anda
-const char *WIFI_SSID = "TATA";
-const char *WIFI_PASS = "Rahasia1234.";
-// const char *WIFI_SSID = "Crzx";
-// const char *WIFI_PASS = "CrzxaExe3";
+const char *WIFI_SSID = "Crzx";
+const char *WIFI_PASS = "CrzxaExe3";
 
 // ===========================
 // Camera pin definition (ESP32-S3 CAM / Freenove ESP32-S3 WROOM style)
@@ -45,10 +43,9 @@ static const int ROI_X = 16;      // batas kiri tray (piksel), dari 0
 static const int ROI_Y = 16;      // batas atas tray
 static const int ROI_W = 288;     // lebar ROI (0 = sampai tepi frame)
 static const int ROI_H = 208;     // tinggi ROI (0 = sampai tepi frame)
-static const uint8_t THRESH = 160; // ambang 0-255
-static const bool FG_LIGHT = true;  // true: pil lebih terang dari tray. false: pil lebih gelap.
-static const int MIN_AREA = 60;    // luas minimum blob (piksel) agar dihitung (awal QQVGA: 15)
-static const int MAX_AREA = 16000; // luas maksimum blob (piksel) (awal QQVGA: 4000)
+static const bool FG_LIGHT = false; // default arah: true = pil lebih terang dari latar, false = lebih gelap (bisa diubah per-request: ?fg=0/1)
+// Parameter segmentasi (BG_WIN, DELTA, MIN_AREA, MAX_AREA, A_SINGLE) ada di blok "Inti penghitung" di bawah.
+#define LOCK_CAMERA 0              // 1 = kunci exposure/gain/white-balance (lihat initCamera) agar kontras stabil antar-frame
 
 // Ambil nilai grayscale (0-255) dari frame RGB565.
 // shortcut: konversi per-piksel saat dibutuhkan (tanpa buffer grayscale terpisah), cukup untuk QQVGA.
@@ -62,7 +59,6 @@ static inline uint8_t pixel_gray(const camera_fb_t *fb, size_t x, size_t y)
   return (uint8_t)((r * 30 + g * 59 + b * 11) / 100);
 }
 
-struct Pt { uint16_t x; uint16_t y; };
 
 static void draw_dot(camera_fb_t *fb, int x, int y)
 {
@@ -96,96 +92,195 @@ static bool get_fg_param(httpd_req_t *req)
   return fg;
 }
 
-static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts, bool fgLight)
-{
-  int x0 = ROI_X;
-  int y0 = ROI_Y;
-  int w = (ROI_W > 0) ? ROI_W : ((int)fb->width - x0);
-  int h = (ROI_H > 0) ? ROI_H : ((int)fb->height - y0);
-  if (x0 < 0) x0 = 0;
-  if (y0 < 0) y0 = 0;
-  if (x0 + w > (int)fb->width) w = (int)fb->width - x0;
-  if (y0 + h > (int)fb->height) h = (int)fb->height - y0;
-  if (w <= 0 || h <= 0) return -1;
+// ===== Inti penghitung (flatten latar lokal + opening + hitung per luas) =====
+struct Pt { uint16_t x; uint16_t y; uint16_t n; };   // n = estimasi jumlah pil pada blob ini
 
-  int total = w * h;
-  uint8_t *vis = (uint8_t *)calloc((total + 7) / 8, 1);
-  uint32_t *stack = (uint32_t *)malloc(total * sizeof(uint32_t)); // uint32_t agar aman untuk QVGA (76800 px)
-  if (!vis || !stack)
+static const int BG_WIN    = 41;    // jendela rata-rata latar lokal (piksel, ganjil). >= 3x panjang butir
+static const int DELTA     = 12;    // selisih minimal (0-255) antara piksel dan latar lokal agar dianggap pil
+static const int MIN_AREA  = 50;    // blob lebih kecil dari ini = noise
+static const int MAX_AREA  = 8000;  // blob lebih besar dari ini = bukan pil (tangan/tepi tray) -> diabaikan
+static const int A_SINGLE  = 110;   // luas 1 pil pada QVGA (piksel). 0 = otomatis (median luas blob)
+static const int MAX_BLOBS = 256;
+
+struct Blob { uint32_t area; uint16_t cx, cy; };
+
+static void *buf_alloc(size_t n)
+{
+  if (psramFound()) { void *p = ps_malloc(n); if (p) return p; }
+  return malloc(n);
+}
+
+// gray: buffer grayscale ROI ukuran w*h. maskOut (opsional, w*h): 255 = foreground hasil segmentasi.
+static int count_core(const uint8_t *gray, int w, int h, bool fgLight,
+                      Pt *pts, int maxPts, uint8_t *maskOut, int *nBlobsOut)
+{
+  const size_t total = (size_t)w * h;
+  uint32_t *integ = (uint32_t *)buf_alloc((size_t)(w + 1) * (h + 1) * sizeof(uint32_t));
+  uint8_t  *mask  = (uint8_t *)buf_alloc(total);
+  uint8_t  *tmp   = (uint8_t *)buf_alloc(total);
+  uint32_t *stack = (uint32_t *)buf_alloc(total * sizeof(uint32_t));
+  if (!integ || !mask || !tmp || !stack)
   {
-    free(vis);
-    free(stack);
-    Serial.println("count_pills: out of memory");
+    free(integ); free(mask); free(tmp); free(stack);
     return -1;
   }
 
-  int count = 0;
+  // 1) integral image untuk rata-rata latar lokal
+  for (int x = 0; x <= w; x++) integ[x] = 0;
   for (int y = 0; y < h; y++)
   {
+    uint32_t row = 0;
+    integ[(size_t)(y + 1) * (w + 1)] = 0;
     for (int x = 0; x < w; x++)
     {
-      int idx = y * w + x;
-      if (vis[idx >> 3] & (1 << (idx & 7))) continue;
-
-      uint8_t g = pixel_gray(fb, x0 + x, y0 + y);
-      bool fg = fgLight ? (g >= THRESH) : (g <= THRESH);
-      if (!fg) continue;
-
-      // Flood-fill (4-neighborhood) untuk hitung luas blob.
-      int area = 0;
-      int sumX = 0;
-      int sumY = 0;
-      int sp = 0;
-      stack[sp++] = idx;
-      vis[idx >> 3] |= (1 << (idx & 7));
-      while (sp > 0)
-      {
-        int cur = stack[--sp];
-        area++;
-        int cx = cur % w;
-        int cy = cur / w;
-        sumX += cx;
-        sumY += cy;
-        const int dx[4] = {1, -1, 0, 0};
-        const int dy[4] = {0, 0, 1, -1};
-        for (int k = 0; k < 4; k++)
-        {
-          int nx = cx + dx[k];
-          int ny = cy + dy[k];
-          if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-          int nidx = ny * w + nx;
-          if (vis[nidx >> 3] & (1 << (nidx & 7))) continue;
-          uint8_t ng = pixel_gray(fb, x0 + nx, y0 + ny);
-          bool nfg = fgLight ? (ng >= THRESH) : (ng <= THRESH);
-          if (!nfg) continue;
-          vis[nidx >> 3] |= (1 << (nidx & 7));
-          stack[sp++] = nidx;
-        }
-      }
-
-      if (area >= MIN_AREA && area <= MAX_AREA)
-      {
-        int cxp = x0 + (sumX / area);
-        int cyp = y0 + (sumY / area);
-        if (pts && count < maxPts)
-        {
-          pts[count].x = (uint16_t)cxp;
-          pts[count].y = (uint16_t)cyp;
-        }
-        count++;
-        Serial.printf("blob: area=%d start=(%d,%d)\n", area, x0 + x, y0 + y);
-      }
-      else
-      {
-        // skip blob = blob terdeteksi tapi tidak dihitung (area di luar MIN_AREA..MAX_AREA, biasanya noise/background).
-        Serial.printf("skip blob: area=%d\n", area);
-      }
+      row += gray[(size_t)y * w + x];
+      integ[(size_t)(y + 1) * (w + 1) + x + 1] = integ[(size_t)y * (w + 1) + x + 1] + row;
     }
   }
 
-  free(vis);
-  free(stack);
-  Serial.printf("count=%d\n", count);
+  // 2) foreground = berbeda >= DELTA dari latar lokal (arah sesuai fgLight)
+  const int r = BG_WIN / 2;
+  for (int y = 0; y < h; y++)
+  {
+    int y1 = y - r < 0 ? 0 : y - r;
+    int y2 = y + r >= h ? h - 1 : y + r;
+    for (int x = 0; x < w; x++)
+    {
+      int x1 = x - r < 0 ? 0 : x - r;
+      int x2 = x + r >= w ? w - 1 : x + r;
+      uint32_t s = integ[(size_t)(y2 + 1) * (w + 1) + (x2 + 1)] - integ[(size_t)y1 * (w + 1) + (x2 + 1)]
+                 - integ[(size_t)(y2 + 1) * (w + 1) + x1] + integ[(size_t)y1 * (w + 1) + x1];
+      int mean = (int)(s / (uint32_t)((x2 - x1 + 1) * (y2 - y1 + 1)));
+      int g = gray[(size_t)y * w + x];
+      int diff = fgLight ? (g - mean) : (mean - g);
+      mask[(size_t)y * w + x] = diff > DELTA ? 1 : 0;
+    }
+  }
+
+  // 3) opening 3x3 silang (erosi lalu dilasi): hapus bintik & pisahkan butir yang menempel tipis
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+    {
+      size_t i = (size_t)y * w + x;
+      bool v = mask[i] && x > 0 && y > 0 && x < w - 1 && y < h - 1 &&
+               mask[i - 1] && mask[i + 1] && mask[i - w] && mask[i + w];
+      tmp[i] = v ? 1 : 0;
+    }
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+    {
+      size_t i = (size_t)y * w + x;
+      bool v = tmp[i] || (x > 0 && tmp[i - 1]) || (x < w - 1 && tmp[i + 1]) ||
+               (y > 0 && tmp[i - w]) || (y < h - 1 && tmp[i + w]);
+      mask[i] = v ? 1 : 0;
+    }
+  if (maskOut) for (size_t i = 0; i < total; i++) maskOut[i] = mask[i] ? 255 : 0;
+
+  // 4) connected components (4-tetangga), kumpulkan luas + centroid
+  static Blob blobs[MAX_BLOBS];
+  int nb = 0;
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+    {
+      size_t start = (size_t)y * w + x;
+      if (!mask[start]) continue;
+      uint32_t area = 0, sx = 0, sy = 0;
+      int sp = 0;
+      stack[sp++] = (uint32_t)start;
+      mask[start] = 0;
+      while (sp > 0)
+      {
+        uint32_t cur = stack[--sp];
+        int cx = cur % w, cy = cur / w;
+        area++; sx += cx; sy += cy;
+        if (cx + 1 < w && mask[cur + 1]) { mask[cur + 1] = 0; stack[sp++] = cur + 1; }
+        if (cx > 0     && mask[cur - 1]) { mask[cur - 1] = 0; stack[sp++] = cur - 1; }
+        if (cy + 1 < h && mask[cur + w]) { mask[cur + w] = 0; stack[sp++] = cur + w; }
+        if (cy > 0     && mask[cur - w]) { mask[cur - w] = 0; stack[sp++] = cur - w; }
+      }
+      if (area < (uint32_t)MIN_AREA || area > (uint32_t)MAX_AREA) continue;
+      if (nb < MAX_BLOBS) { blobs[nb].area = area; blobs[nb].cx = sx / area; blobs[nb].cy = sy / area; nb++; }
+    }
+
+  // 5) luas acuan 1 pil
+  int aRef = A_SINGLE;
+  if (aRef <= 0 && nb > 0)
+  {
+    static uint32_t a[MAX_BLOBS];   // static: hemat stack task HTTP
+    for (int i = 0; i < nb; i++) a[i] = blobs[i].area;
+    for (int i = 1; i < nb; i++) { uint32_t v = a[i]; int j = i - 1; while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; } a[j + 1] = v; }
+    aRef = (int)a[nb / 2];
+  }
+  if (aRef < 1) aRef = 1;
+
+  // 6) jumlah = sum round(area / aRef), minimal 1 per blob
+  int count = 0;
+  int stored = 0;
+  for (int i = 0; i < nb; i++)
+  {
+    int n = (int)((blobs[i].area + aRef / 2) / aRef);
+    if (n < 1) n = 1;
+    count += n;
+    if (pts && i < maxPts)
+    {
+      pts[i].x = blobs[i].cx; pts[i].y = blobs[i].cy; pts[i].n = (uint16_t)n;
+      stored++;
+    }
+  }
+  if (nBlobsOut) *nBlobsOut = stored;
+
+  free(integ); free(mask); free(tmp); free(stack);
+  return count;
+}
+
+// Hitung ROI di dalam frame; return false jika ROI tidak valid.
+static bool roi_rect(const camera_fb_t *fb, int *x0, int *y0, int *w, int *h)
+{
+  int X = ROI_X, Y = ROI_Y;
+  int W = (ROI_W > 0) ? ROI_W : ((int)fb->width - X);
+  int H = (ROI_H > 0) ? ROI_H : ((int)fb->height - Y);
+  if (X < 0) X = 0;
+  if (Y < 0) Y = 0;
+  if (X + W > (int)fb->width) W = (int)fb->width - X;
+  if (Y + H > (int)fb->height) H = (int)fb->height - Y;
+  if (W <= 0 || H <= 0) return false;
+  *x0 = X; *y0 = Y; *w = W; *h = H;
+  return true;
+}
+
+// pts: centroid blob dalam koordinat frame. nBlobs: jumlah blob yang tersimpan di pts. maskOut (opsional): buffer w*h hasil segmentasi.
+static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts, bool fgLight,
+                       int *nBlobs = NULL, uint8_t *maskOut = NULL)
+{
+  int x0, y0, w, h;
+  if (nBlobs) *nBlobs = 0;
+  if (!roi_rect(fb, &x0, &y0, &w, &h)) return -1;
+
+  uint8_t *gray = (uint8_t *)buf_alloc((size_t)w * h);
+  if (!gray)
+  {
+    Serial.println("count_pills: out of memory");
+    return -1;
+  }
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+      gray[(size_t)y * w + x] = pixel_gray(fb, x0 + x, y0 + y);
+
+  int nb = 0;
+  int count = count_core(gray, w, h, fgLight, pts, maxPts, maskOut, &nb);
+  free(gray);
+  if (count < 0)
+  {
+    Serial.println("count_pills: out of memory");
+    return -1;
+  }
+  for (int i = 0; i < nb; i++)
+  {
+    pts[i].x += x0;
+    pts[i].y += y0;
+  }
+  if (nBlobs) *nBlobs = nb;
+  Serial.printf("count=%d (blob=%d, fg=%d)\n", count, nb, fgLight ? 1 : 0);
   return count;
 }
 
@@ -225,10 +320,11 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <button id="refreshBtn">Refresh Stream</button>
       <a class="btn" href="/jpg" target="_blank">Ambil Foto (JPG)</a>
       <button id="countBtn">Hitung</button>
-      <a class="btn" id="debugLink" href="/debug?fg=1" target="_blank">Debug (dot)</a>
+      <a class="btn" id="debugLink" href="/debug?fg=0" target="_blank">Debug (dot)</a>
+      <a class="btn" id="maskLink" href="/mask?fg=0" target="_blank">Mask</a>
     </div>
     <div class="actions">
-      <label><input type="checkbox" id="fg" checked> Objek lebih terang (fg=1)</label>
+      <label><input type="checkbox" id="fg"> Objek lebih terang (fg=1)</label>
     </div>
     <div class="result">Jumlah pil: <strong id="count">-</strong></div>
     <div class="note">Garis hijau = area ROI hitung pil. Jika gambar tidak muncul, pastikan mapping pin kamera sesuai modul.</div>
@@ -244,6 +340,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     });
     document.getElementById('fg').addEventListener('change', function () {
       document.getElementById('debugLink').href = '/debug?fg=' + fgVal();
+      document.getElementById('maskLink').href = '/mask?fg=' + fgVal();
     });
     document.getElementById('countBtn').addEventListener('click', async function () {
       const el = document.getElementById('count');
@@ -318,6 +415,49 @@ static esp_err_t count_handler(httpd_req_t *req)
   return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t mask_handler(httpd_req_t *req)
+{
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb)
+  {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+  int x0, y0, w, h;
+  if (!roi_rect(fb, &x0, &y0, &w, &h))
+  {
+    esp_camera_fb_return(fb);
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+  uint8_t *mask = (uint8_t *)buf_alloc((size_t)w * h);
+  bool fg = get_fg_param(req);
+  int n = mask ? count_pills(fb, NULL, 0, fg, NULL, mask) : -1;
+  esp_camera_fb_return(fb);
+  if (!mask || n < 0)
+  {
+    free(mask);
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  uint8_t *jpg_buf = NULL;
+  size_t jpg_len = 0;
+  bool converted = fmt2jpg(mask, (size_t)w * h, w, h, PIXFORMAT_GRAYSCALE, 80, &jpg_buf, &jpg_len);
+  free(mask);
+  if (!converted)
+  {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+  httpd_resp_set_type(req, "image/jpeg");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  esp_err_t res = httpd_resp_send(req, (const char *)jpg_buf, jpg_len);
+  free(jpg_buf);
+  return res;
+}
+
 static esp_err_t debug_handler(httpd_req_t *req)
 {
   camera_fb_t *fb = esp_camera_fb_get();
@@ -330,9 +470,9 @@ static esp_err_t debug_handler(httpd_req_t *req)
   Pt pts[100];
   bool fg = get_fg_param(req);
   Serial.printf("fg=%d\n", fg ? 1 : 0);
-  int n = count_pills(fb, pts, 100, fg);
-  int drawN = n < 100 ? n : 100;
-  for (int i = 0; i < drawN; i++)
+  int nb = 0;
+  int n = count_pills(fb, pts, 100, fg, &nb);
+  for (int i = 0; i < nb; i++)
   {
     draw_dot(fb, pts[i].x, pts[i].y);
   }
@@ -431,6 +571,7 @@ static void startCameraServer()
   config.server_port = 80;
   config.ctrl_port = 32768;
   config.max_uri_handlers = 8;
+  config.stack_size = 8192; // count_pills dipanggil dari handler HTTP; default 4096 terlalu mepet
 
   httpd_uri_t index_uri = {
       .uri = "/",
@@ -448,6 +589,12 @@ static void startCameraServer()
       .uri = "/count",
       .method = HTTP_GET,
       .handler = count_handler,
+      .user_ctx = NULL};
+
+  httpd_uri_t mask_uri = {
+      .uri = "/mask",
+      .method = HTTP_GET,
+      .handler = mask_handler,
       .user_ctx = NULL};
 
   httpd_uri_t debug_uri = {
@@ -469,6 +616,7 @@ static void startCameraServer()
     httpd_register_uri_handler(camera_httpd, &jpg_uri);
     httpd_register_uri_handler(camera_httpd, &count_uri);
     httpd_register_uri_handler(camera_httpd, &debug_uri);
+    httpd_register_uri_handler(camera_httpd, &mask_uri);
   }
   else
   {
@@ -571,6 +719,15 @@ static bool initCamera()
     s->set_wpc(s, 1);   // white pixel correction
     s->set_raw_gma(s, 1);
     s->set_dcw(s, 1);   // downsize enable (berguna saat resolusi kecil)
+#if LOCK_CAMERA
+    // Kunci eksposur/gain/white-balance supaya kontras pil stabil antar-frame. Sesuaikan nilai dengan pencahayaan Anda.
+    s->set_exposure_ctrl(s, 0);
+    s->set_aec_value(s, 300);   // 0-1200
+    s->set_gain_ctrl(s, 0);
+    s->set_agc_gain(s, 5);      // 0-30
+    s->set_whitebal(s, 0);
+    s->set_awb_gain(s, 0);
+#endif
   }
 
   Serial.println("Camera initialized");
@@ -632,6 +789,9 @@ void setup()
   Serial.print("Hitung pil: http://");
   Serial.print(WiFi.localIP());
   Serial.println("/count");
+  Serial.print("Mask: http://");
+  Serial.print(WiFi.localIP());
+  Serial.println("/mask");
   Serial.print("Debug (dot): http://");
   Serial.print(WiFi.localIP());
   Serial.println("/debug");
