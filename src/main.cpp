@@ -664,19 +664,23 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
           </div>
           <div class="field">
             <label for="as">A_SINGLE <span class="hint">luas 1 pil</span></label>
-            <input id="as" type="number" value="110">
+            <input id="as" type="number" value="330">
           </div>
           <div class="field">
             <label for="minA">MIN_AREA <span class="hint">abaikan blob kecil</span></label>
-            <input id="minA" type="number" value="50">
+            <input id="minA" type="number" value="100">
           </div>
           <div class="field">
             <label for="maxA">MAX_AREA <span class="hint">abaikan blob besar</span></label>
-            <input id="maxA" type="number" value="8000">
+            <input id="maxA" type="number" value="2500">
           </div>
           <div class="field">
             <label for="bg">BG_WIN <span class="hint">jendela latar</span></label>
-            <input id="bg" type="number" value="41">
+            <input id="bg" type="number" value="31">
+          </div>
+          <div class="field">
+            <label for="openN">OPEN_ITERS <span class="hint">iterasi opening</span></label>
+            <input id="openN" type="number" value="1" min="0" max="3">
           </div>
           <div class="field">
             <label for="frames">frames <span class="hint">median N frame</span></label>
