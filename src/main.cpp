@@ -81,7 +81,22 @@ static void draw_dot(camera_fb_t *fb, int x, int y)
   }
 }
 
-static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts)
+static bool get_fg_param(httpd_req_t *req)
+{
+  bool fg = FG_LIGHT;
+  char buf[64];
+  if (httpd_req_get_url_query_str(req, buf, sizeof(buf)) == ESP_OK)
+  {
+    char val[8];
+    if (httpd_query_key_value(buf, "fg", val, sizeof(val)) == ESP_OK)
+    {
+      fg = atoi(val) != 0;
+    }
+  }
+  return fg;
+}
+
+static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts, bool fgLight)
 {
   int x0 = ROI_X;
   int y0 = ROI_Y;
@@ -113,7 +128,7 @@ static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts)
       if (vis[idx >> 3] & (1 << (idx & 7))) continue;
 
       uint8_t g = pixel_gray(fb, x0 + x, y0 + y);
-      bool fg = FG_LIGHT ? (g >= THRESH) : (g <= THRESH);
+      bool fg = fgLight ? (g >= THRESH) : (g <= THRESH);
       if (!fg) continue;
 
       // Flood-fill (4-neighborhood) untuk hitung luas blob.
@@ -141,7 +156,7 @@ static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts)
           int nidx = ny * w + nx;
           if (vis[nidx >> 3] & (1 << (nidx & 7))) continue;
           uint8_t ng = pixel_gray(fb, x0 + nx, y0 + ny);
-          bool nfg = FG_LIGHT ? (ng >= THRESH) : (ng <= THRESH);
+          bool nfg = fgLight ? (ng >= THRESH) : (ng <= THRESH);
           if (!nfg) continue;
           vis[nidx >> 3] |= (1 << (nidx & 7));
           stack[sp++] = nidx;
@@ -210,7 +225,10 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <button id="refreshBtn">Refresh Stream</button>
       <a class="btn" href="/jpg" target="_blank">Ambil Foto (JPG)</a>
       <button id="countBtn">Hitung</button>
-      <a class="btn" href="/debug" target="_blank">Debug (dot)</a>
+      <a class="btn" id="debugLink" href="/debug?fg=1" target="_blank">Debug (dot)</a>
+    </div>
+    <div class="actions">
+      <label><input type="checkbox" id="fg" checked> Objek lebih terang (fg=1)</label>
     </div>
     <div class="result">Jumlah pil: <strong id="count">-</strong></div>
     <div class="note">Garis hijau = area ROI hitung pil. Jika gambar tidak muncul, pastikan mapping pin kamera sesuai modul.</div>
@@ -220,14 +238,18 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     const streamUrl = 'http://' + window.location.hostname + ':81/stream';
     const img = document.getElementById('stream');
     img.src = streamUrl;
+    function fgVal() { return document.getElementById('fg').checked ? '1' : '0'; }
     document.getElementById('refreshBtn').addEventListener('click', function () {
       img.src = streamUrl + '?ts=' + Date.now();
+    });
+    document.getElementById('fg').addEventListener('change', function () {
+      document.getElementById('debugLink').href = '/debug?fg=' + fgVal();
     });
     document.getElementById('countBtn').addEventListener('click', async function () {
       const el = document.getElementById('count');
       el.textContent = '...';
       try {
-        const n = await fetch('/count').then(r => r.text());
+        const n = await fetch('/count?fg=' + fgVal()).then(r => r.text());
         el.textContent = n;
       } catch (e) {
         el.textContent = 'err';
@@ -282,7 +304,9 @@ static esp_err_t count_handler(httpd_req_t *req)
     return ESP_FAIL;
   }
 
-  int n = count_pills(fb, NULL, 0);
+  bool fg = get_fg_param(req);
+  Serial.printf("fg=%d\n", fg ? 1 : 0);
+  int n = count_pills(fb, NULL, 0, fg);
   esp_camera_fb_return(fb);
 
   char buf[16];
@@ -304,7 +328,9 @@ static esp_err_t debug_handler(httpd_req_t *req)
   }
 
   Pt pts[100];
-  int n = count_pills(fb, pts, 100);
+  bool fg = get_fg_param(req);
+  Serial.printf("fg=%d\n", fg ? 1 : 0);
+  int n = count_pills(fb, pts, 100, fg);
   int drawN = n < 100 ? n : 100;
   for (int i = 0; i < drawN; i++)
   {
