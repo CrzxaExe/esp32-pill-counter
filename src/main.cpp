@@ -81,7 +81,7 @@ static void draw_dot(camera_fb_t *fb, int x, int y)
 static bool get_fg_param(httpd_req_t *req)
 {
   bool fg = FG_LIGHT;
-  char buf[64];
+  char buf[128]; // samakan dengan get_query_int: query UI lengkap ~59 byte, sisa headroom kecil di 64
   if (httpd_req_get_url_query_str(req, buf, sizeof(buf)) == ESP_OK)
   {
     char val[8];
@@ -663,8 +663,9 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
             <input id="delta" type="number" value="12">
           </div>
           <div class="field">
-            <label for="as">A_SINGLE <span class="hint">luas 1 pil</span></label>
+            <label for="as">A_SINGLE <span class="hint">luas 1 pil · 0 = auto</span></label>
             <input id="as" type="number" value="330">
+            <button id="asAutoBtn" class="btn btn-secondary" type="button">Auto</button>
           </div>
           <div class="field">
             <label for="minA">MIN_AREA <span class="hint">abaikan blob kecil</span></label>
