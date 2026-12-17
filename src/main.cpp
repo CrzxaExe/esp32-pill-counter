@@ -40,14 +40,15 @@ static httpd_handle_t stream_httpd = NULL;
 static httpd_handle_t camera_httpd = NULL;
 
 // ====== Tuning hitung pil (/count) ======
-static const int ROI_X = 8;       // batas kiri tray (piksel), dari 0
-static const int ROI_Y = 8;       // batas atas tray
-static const int ROI_W = 144;     // lebar ROI (0 = sampai tepi frame)
-static const int ROI_H = 104;     // tinggi ROI (0 = sampai tepi frame)
+// Frame: QVGA 320x240 (nilai asli QQVGA 160x120). Sesuaikan ROI/area setelah ganti resolusi.
+static const int ROI_X = 16;      // batas kiri tray (piksel), dari 0
+static const int ROI_Y = 16;      // batas atas tray
+static const int ROI_W = 288;     // lebar ROI (0 = sampai tepi frame)
+static const int ROI_H = 208;     // tinggi ROI (0 = sampai tepi frame)
 static const uint8_t THRESH = 160; // ambang 0-255
 static const bool FG_LIGHT = true;  // true: pil lebih terang dari tray. false: pil lebih gelap.
-static const int MIN_AREA = 15;    // luas minimum blob (piksel) agar dihitung
-static const int MAX_AREA = 4000;  // luas maksimum blob (piksel)
+static const int MIN_AREA = 60;    // luas minimum blob (piksel) agar dihitung (awal QQVGA: 15)
+static const int MAX_AREA = 16000; // luas maksimum blob (piksel) (awal QQVGA: 4000)
 
 // Ambil nilai grayscale (0-255) dari frame RGB565.
 // shortcut: konversi per-piksel saat dibutuhkan (tanpa buffer grayscale terpisah), cukup untuk QQVGA.
@@ -94,7 +95,7 @@ static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts)
 
   int total = w * h;
   uint8_t *vis = (uint8_t *)calloc((total + 7) / 8, 1);
-  uint16_t *stack = (uint16_t *)malloc(total * sizeof(uint16_t)); // cukup untuk QQVGA (max 19200)
+  uint32_t *stack = (uint32_t *)malloc(total * sizeof(uint32_t)); // uint32_t agar aman untuk QVGA (76800 px)
   if (!vis || !stack)
   {
     free(vis);
@@ -502,7 +503,7 @@ static bool initCamera()
   {
     // Preset ringan: prioritas bandwidth/CPU rendah dan stream lebih lancar.
     // Urutan resolusi (ringan -> berat): QQVGA(160x120) < QVGA(320x240) < VGA(640x480)
-    config.frame_size = FRAMESIZE_QQVGA; // 160x120, paling ringan. Ganti ke QVGA jika terlalu kecil.
+    config.frame_size = FRAMESIZE_QVGA; // 320x240. Nilai asli: FRAMESIZE_QQVGA (160x120).
     config.jpeg_quality = 12;            // kualitas konversi JPEG (frame2jpg), 0-63 lebih kecil = lebih bagus
     config.fb_count = 1;                 // 1 buffer = lebih hemat RAM; ubah ke 2 jika ingin lebih smooth
     config.fb_location = CAMERA_FB_IN_PSRAM;
@@ -510,7 +511,7 @@ static bool initCamera()
   }
   else
   {
-    config.frame_size = FRAMESIZE_QQVGA; // paling ringan untuk board tanpa PSRAM
+    config.frame_size = FRAMESIZE_QVGA; // 320x240. Nilai asli: FRAMESIZE_QQVGA (160x120).
     config.jpeg_quality = 20;            // kompresi lebih tinggi agar lebih ringan
     config.fb_count = 1;
     config.fb_location = CAMERA_FB_IN_DRAM;
