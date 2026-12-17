@@ -102,6 +102,42 @@ static const int MAX_AREA  = 8000;  // blob lebih besar dari ini = bukan pil (ta
 static const int A_SINGLE  = 110;   // luas 1 pil pada QVGA (piksel). 0 = otomatis (median luas blob)
 static const int MAX_BLOBS = 256;
 
+struct CountParams {
+  bool fgLight;
+  int delta;
+  int bgWin;
+  int minArea;
+  int maxArea;
+  int aSingle;
+};
+
+static int get_query_int(httpd_req_t *req, const char *key, int def)
+{
+  char buf[128];
+  if (httpd_req_get_url_query_str(req, buf, sizeof(buf)) != ESP_OK) return def;
+  char val[16];
+  if (httpd_query_key_value(buf, key, val, sizeof(val)) != ESP_OK) return def;
+  return atoi(val);
+}
+
+static CountParams get_params(httpd_req_t *req)
+{
+  CountParams p;
+  p.fgLight = get_fg_param(req);
+  p.delta = get_query_int(req, "delta", DELTA);
+  p.bgWin = get_query_int(req, "bg", BG_WIN);
+  p.minArea = get_query_int(req, "min", MIN_AREA);
+  p.maxArea = get_query_int(req, "max", MAX_AREA);
+  p.aSingle = get_query_int(req, "as", A_SINGLE);
+  if (p.bgWin < 3) p.bgWin = 3;
+  if ((p.bgWin % 2) == 0) p.bgWin++; // harus ganjil
+  if (p.delta < 0) p.delta = 0;
+  if (p.minArea < 0) p.minArea = 0;
+  if (p.maxArea < p.minArea) p.maxArea = p.minArea;
+  if (p.aSingle < 0) p.aSingle = 0;
+  return p;
+}
+
 struct Blob { uint32_t area; uint16_t cx, cy; };
 
 static void *buf_alloc(size_t n)
@@ -111,7 +147,7 @@ static void *buf_alloc(size_t n)
 }
 
 // gray: buffer grayscale ROI ukuran w*h. maskOut (opsional, w*h): 255 = foreground hasil segmentasi.
-static int count_core(const uint8_t *gray, int w, int h, bool fgLight,
+static int count_core(const uint8_t *gray, int w, int h, const CountParams &p,
                       Pt *pts, int maxPts, uint8_t *maskOut, int *nBlobsOut)
 {
   const size_t total = (size_t)w * h;
@@ -139,7 +175,7 @@ static int count_core(const uint8_t *gray, int w, int h, bool fgLight,
   }
 
   // 2) foreground = berbeda >= DELTA dari latar lokal (arah sesuai fgLight)
-  const int r = BG_WIN / 2;
+  const int r = p.bgWin / 2;
   for (int y = 0; y < h; y++)
   {
     int y1 = y - r < 0 ? 0 : y - r;
@@ -152,8 +188,8 @@ static int count_core(const uint8_t *gray, int w, int h, bool fgLight,
                  - integ[(size_t)(y2 + 1) * (w + 1) + x1] + integ[(size_t)y1 * (w + 1) + x1];
       int mean = (int)(s / (uint32_t)((x2 - x1 + 1) * (y2 - y1 + 1)));
       int g = gray[(size_t)y * w + x];
-      int diff = fgLight ? (g - mean) : (mean - g);
-      mask[(size_t)y * w + x] = diff > DELTA ? 1 : 0;
+      int diff = p.fgLight ? (g - mean) : (mean - g);
+      mask[(size_t)y * w + x] = diff > p.delta ? 1 : 0;
     }
   }
 
@@ -198,12 +234,12 @@ static int count_core(const uint8_t *gray, int w, int h, bool fgLight,
         if (cy + 1 < h && mask[cur + w]) { mask[cur + w] = 0; stack[sp++] = cur + w; }
         if (cy > 0     && mask[cur - w]) { mask[cur - w] = 0; stack[sp++] = cur - w; }
       }
-      if (area < (uint32_t)MIN_AREA || area > (uint32_t)MAX_AREA) continue;
+      if (area < (uint32_t)p.minArea || area > (uint32_t)p.maxArea) continue;
       if (nb < MAX_BLOBS) { blobs[nb].area = area; blobs[nb].cx = sx / area; blobs[nb].cy = sy / area; nb++; }
     }
 
   // 5) luas acuan 1 pil
-  int aRef = A_SINGLE;
+  int aRef = p.aSingle;
   if (aRef <= 0 && nb > 0)
   {
     static uint32_t a[MAX_BLOBS];   // static: hemat stack task HTTP
@@ -227,7 +263,7 @@ static int count_core(const uint8_t *gray, int w, int h, bool fgLight,
       stored++;
     }
   }
-  if (nBlobsOut) *nBlobsOut = stored;
+  if (nBlobsOut) *nBlobsOut = nb; // total blob terfilter (bukan hanya yang tersimpan ke pts)
 
   free(integ); free(mask); free(tmp); free(stack);
   return count;
@@ -248,8 +284,8 @@ static bool roi_rect(const camera_fb_t *fb, int *x0, int *y0, int *w, int *h)
   return true;
 }
 
-// pts: centroid blob dalam koordinat frame. nBlobs: jumlah blob yang tersimpan di pts. maskOut (opsional): buffer w*h hasil segmentasi.
-static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts, bool fgLight,
+// pts: centroid blob dalam koordinat frame. nBlobs: jumlah blob terfilter. maskOut (opsional): buffer w*h hasil segmentasi.
+static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts, const CountParams &p,
                        int *nBlobs = NULL, uint8_t *maskOut = NULL)
 {
   int x0, y0, w, h;
@@ -267,20 +303,22 @@ static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts, bool fgLight,
       gray[(size_t)y * w + x] = pixel_gray(fb, x0 + x, y0 + y);
 
   int nb = 0;
-  int count = count_core(gray, w, h, fgLight, pts, maxPts, maskOut, &nb);
+  int count = count_core(gray, w, h, p, pts, maxPts, maskOut, &nb);
   free(gray);
   if (count < 0)
   {
     Serial.println("count_pills: out of memory");
     return -1;
   }
-  for (int i = 0; i < nb; i++)
+  int drawN = nb < maxPts ? nb : maxPts;
+  for (int i = 0; i < drawN; i++)
   {
     pts[i].x += x0;
     pts[i].y += y0;
   }
   if (nBlobs) *nBlobs = nb;
-  Serial.printf("count=%d (blob=%d, fg=%d)\n", count, nb, fgLight ? 1 : 0);
+  Serial.printf("count=%d (blob=%d, fg=%d, delta=%d, bg=%d, min=%d, max=%d, as=%d)\n",
+                count, nb, p.fgLight ? 1 : 0, p.delta, p.bgWin, p.minArea, p.maxArea, p.aSingle);
   return count;
 }
 
@@ -324,7 +362,13 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <a class="btn" id="maskLink" href="/mask?fg=0" target="_blank">Mask</a>
     </div>
     <div class="actions">
-      <label><input type="checkbox" id="fg"> Objek lebih terang (fg=1)</label>
+      <label><input type="checkbox" id="fg"> fg terang</label>
+      <label>delta <input id="delta" type="number" value="12" style="width:56px"></label>
+      <label>as <input id="as" type="number" value="110" style="width:56px"></label>
+      <label>min <input id="minA" type="number" value="50" style="width:56px"></label>
+      <label>max <input id="maxA" type="number" value="8000" style="width:64px"></label>
+      <label>bg <input id="bg" type="number" value="41" style="width:48px"></label>
+      <label>frames <input id="frames" type="number" value="3" min="1" max="7" style="width:48px"></label>
     </div>
     <div class="result">Jumlah pil: <strong id="count">-</strong></div>
     <div class="note">Garis hijau = area ROI hitung pil. Jika gambar tidak muncul, pastikan mapping pin kamera sesuai modul.</div>
@@ -334,23 +378,30 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     const streamUrl = 'http://' + window.location.hostname + ':81/stream';
     const img = document.getElementById('stream');
     img.src = streamUrl;
-    function fgVal() { return document.getElementById('fg').checked ? '1' : '0'; }
-    document.getElementById('refreshBtn').addEventListener('click', function () {
-      img.src = streamUrl + '?ts=' + Date.now();
-    });
-    document.getElementById('fg').addEventListener('change', function () {
-      document.getElementById('debugLink').href = '/debug?fg=' + fgVal();
-      document.getElementById('maskLink').href = '/mask?fg=' + fgVal();
-    });
+    function q() {
+      const p = new URLSearchParams();
+      p.set('fg', document.getElementById('fg').checked ? '1' : '0');
+      p.set('delta', document.getElementById('delta').value);
+      p.set('as', document.getElementById('as').value);
+      p.set('min', document.getElementById('minA').value);
+      p.set('max', document.getElementById('maxA').value);
+      p.set('bg', document.getElementById('bg').value);
+      p.set('frames', document.getElementById('frames').value);
+      return p.toString();
+    }
+    function syncLinks() {
+      const qs = q();
+      document.getElementById('debugLink').href = '/debug?' + qs;
+      document.getElementById('maskLink').href = '/mask?' + qs;
+    }
+    document.getElementById('refreshBtn').addEventListener('click', function () { img.src = streamUrl + '?ts=' + Date.now(); });
+    ['fg','delta','as','minA','maxA','bg','frames'].forEach(id => document.getElementById(id).addEventListener('change', syncLinks));
+    syncLinks();
     document.getElementById('countBtn').addEventListener('click', async function () {
       const el = document.getElementById('count');
       el.textContent = '...';
-      try {
-        const n = await fetch('/count?fg=' + fgVal()).then(r => r.text());
-        el.textContent = n;
-      } catch (e) {
-        el.textContent = 'err';
-      }
+      try { el.textContent = await fetch('/count?' + q()).then(r => r.text()); }
+      catch (e) { el.textContent = 'err'; }
     });
   </script>
 </body>
@@ -392,22 +443,40 @@ static esp_err_t jpg_handler(httpd_req_t *req)
   return res;
 }
 
+static int median_int(int *v, int n)
+{
+  for (int i = 1; i < n; i++) { int x = v[i], j = i - 1; while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; } v[j + 1] = x; }
+  return v[n / 2];
+}
+
 static esp_err_t count_handler(httpd_req_t *req)
 {
-  camera_fb_t *fb = esp_camera_fb_get();
-  if (!fb)
+  CountParams p = get_params(req);
+  int frames = get_query_int(req, "frames", 1);
+  if (frames < 1) frames = 1;
+  if (frames > 7) frames = 7;
+
+  int vals[7];
+  int got = 0;
+  for (int i = 0; i < frames; i++)
   {
-    httpd_resp_send_500(req);
-    return ESP_FAIL;
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb)
+    {
+      vTaskDelay(pdMS_TO_TICKS(30));
+      continue;
+    }
+    int n = count_pills(fb, NULL, 0, p);
+    esp_camera_fb_return(fb);
+    if (n >= 0) vals[got++] = n;
+    if (frames > 1) vTaskDelay(pdMS_TO_TICKS(60)); // jeda kecil antar frame
   }
 
-  bool fg = get_fg_param(req);
-  Serial.printf("fg=%d\n", fg ? 1 : 0);
-  int n = count_pills(fb, NULL, 0, fg);
-  esp_camera_fb_return(fb);
+  int result = (got > 0) ? median_int(vals, got) : -1;
+  Serial.printf("median=%d from %d/%d frames\n", result, got, frames);
 
   char buf[16];
-  snprintf(buf, sizeof(buf), "%d", n);
+  snprintf(buf, sizeof(buf), "%d", result);
 
   httpd_resp_set_type(req, "text/plain");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -431,8 +500,8 @@ static esp_err_t mask_handler(httpd_req_t *req)
     return ESP_FAIL;
   }
   uint8_t *mask = (uint8_t *)buf_alloc((size_t)w * h);
-  bool fg = get_fg_param(req);
-  int n = mask ? count_pills(fb, NULL, 0, fg, NULL, mask) : -1;
+  CountParams p = get_params(req);
+  int n = mask ? count_pills(fb, NULL, 0, p, NULL, mask) : -1;
   esp_camera_fb_return(fb);
   if (!mask || n < 0)
   {
@@ -468,11 +537,11 @@ static esp_err_t debug_handler(httpd_req_t *req)
   }
 
   Pt pts[100];
-  bool fg = get_fg_param(req);
-  Serial.printf("fg=%d\n", fg ? 1 : 0);
+  CountParams p = get_params(req);
   int nb = 0;
-  int n = count_pills(fb, pts, 100, fg, &nb);
-  for (int i = 0; i < nb; i++)
+  int n = count_pills(fb, pts, 100, p, &nb);
+  int drawN = nb < 100 ? nb : 100;
+  for (int i = 0; i < drawN; i++)
   {
     draw_dot(fb, pts[i].x, pts[i].y);
   }
