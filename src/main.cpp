@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <math.h>
+#include <string.h>
 #include "esp_camera.h"
 #include "img_converters.h"
 #include "esp_http_server.h"
@@ -81,7 +83,7 @@ static void draw_dot(camera_fb_t *fb, int x, int y)
 static bool get_fg_param(httpd_req_t *req)
 {
   bool fg = FG_LIGHT;
-  char buf[128]; // samakan dengan get_query_int: query UI lengkap ~59 byte, sisa headroom kecil di 64
+  char buf[64];
   if (httpd_req_get_url_query_str(req, buf, sizeof(buf)) == ESP_OK)
   {
     char val[8];
@@ -99,7 +101,209 @@ struct Pt
   uint16_t x;
   uint16_t y;
   uint16_t n;
+  char color[24]; // label warna (mendukung 2 warna, mis. "pink+putih")
+  char shape[16]; // pil / tablet / butiran / kapsul / bukan
 }; // n = estimasi jumlah pil pada blob ini
+
+enum ColorId : uint8_t
+{
+  C_HITAM = 0,
+  C_PUTIH,
+  C_ABU,
+  C_MERAH,
+  C_ORANYE,
+  C_KUNING,
+  C_HIJAU,
+  C_BIRU,
+  C_UNGU,
+  C_PINK,
+  C_COKLAT,
+  C_UNKNOWN,
+  C_COUNT
+};
+
+static const char *COLOR_NAMES[C_COUNT] = {
+    "hitam", "putih", "abu", "merah", "oranye", "kuning",
+    "hijau", "biru", "ungu", "pink", "coklat", "unknown"};
+
+struct ColorCountEntry
+{
+  char name[24];
+  uint16_t count;
+};
+
+struct ColorCountMap
+{
+  ColorCountEntry items[16];
+  uint8_t n;
+};
+
+static void color_count_reset(ColorCountMap *m)
+{
+  if (!m)
+    return;
+  m->n = 0;
+  for (int i = 0; i < 16; i++)
+  {
+    m->items[i].name[0] = '\0';
+    m->items[i].count = 0;
+  }
+}
+
+static void color_count_add(ColorCountMap *m, const char *name, uint16_t amount = 1)
+{
+  if (!m || !name || !name[0])
+    return;
+  for (int i = 0; i < m->n && i < 16; i++)
+  {
+    if (strncmp(m->items[i].name, name, sizeof(m->items[i].name)) == 0)
+    {
+      m->items[i].count = (uint16_t)(m->items[i].count + amount);
+      return;
+    }
+  }
+  if (m->n < 16)
+  {
+    strncpy(m->items[m->n].name, name, sizeof(m->items[m->n].name) - 1);
+    m->items[m->n].name[sizeof(m->items[m->n].name) - 1] = '\0';
+    m->items[m->n].count = amount;
+    m->n++;
+  }
+}
+
+struct Rgb
+{
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+};
+
+static inline Rgb rgb565_to_rgb(uint16_t p)
+{
+  Rgb c;
+  c.r = ((p >> 11) & 0x1F) * 255 / 31;
+  c.g = ((p >> 5) & 0x3F) * 255 / 63;
+  c.b = (p & 0x1F) * 255 / 31;
+  return c;
+}
+
+static inline Rgb frame_rgb_at(const camera_fb_t *fb, int x, int y)
+{
+  size_t i = ((size_t)y * fb->width + (size_t)x) * 2;
+  uint16_t p = ((uint16_t)fb->buf[i] << 8) | fb->buf[i + 1];
+  return rgb565_to_rgb(p);
+}
+
+// Mask warna: latar tray putih kehijauan punya saturasi rendah (~18),
+// sedangkan tablet kuning / komponen berwarna punya saturasi jauh lebih tinggi.
+// Kuning diberi toleransi ekstra karena kontras luminansnya kecil.
+static inline bool pixel_is_pill_color(const camera_fb_t *fb, int x, int y, int satMin)
+{
+  Rgb c = frame_rgb_at(fb, x, y);
+  int mx = c.r;
+  if (c.g > mx)
+    mx = c.g;
+  if (c.b > mx)
+    mx = c.b;
+  int mn = c.r;
+  if (c.g < mn)
+    mn = c.g;
+  if (c.b < mn)
+    mn = c.b;
+  if (mx < 70)
+    return false;
+
+  const int chroma = mx - mn;
+  // Kuning: B jelas lebih rendah dari R/G, R dan G hampir setara.
+  bool yellow = (c.b <= (int)c.r - 25) && (c.b <= (int)c.g - 20) && (c.r >= (int)c.g - 25);
+  if (yellow && chroma >= satMin - 12)
+    return true;
+  // Warna lain (merah/hijau/biru/ungu) tetap masuk bila saturasinya cukup.
+  return chroma >= satMin;
+}
+
+static ColorId classify_rgb(uint8_t r8, uint8_t g8, uint8_t b8)
+{
+  // Konversi sederhana ke HSV (H:0-360, S/V:0-100)
+  float r = r8 / 255.0f;
+  float g = g8 / 255.0f;
+  float b = b8 / 255.0f;
+  float maxv = r;
+  if (g > maxv)
+    maxv = g;
+  if (b > maxv)
+    maxv = b;
+  float minv = r;
+  if (g < minv)
+    minv = g;
+  if (b < minv)
+    minv = b;
+  float d = maxv - minv;
+
+  float h = 0.0f;
+  if (d > 0.0001f)
+  {
+    if (maxv == r)
+      h = 60.0f * fmodf(((g - b) / d), 6.0f);
+    else if (maxv == g)
+      h = 60.0f * (((b - r) / d) + 2.0f);
+    else
+      h = 60.0f * (((r - g) / d) + 4.0f);
+  }
+  if (h < 0.0f)
+    h += 360.0f;
+
+  float s = (maxv <= 0.0001f) ? 0.0f : (d / maxv);
+  float v = maxv;
+  int S = (int)(s * 100.0f + 0.5f);
+  int V = (int)(v * 100.0f + 0.5f);
+  int H = (int)(h + 0.5f);
+
+  // Aturan klasifikasi warna obat (heuristik, bisa dituning lewat pencahayaan/LOCK_CAMERA)
+  if (V < 18)
+    return C_HITAM;
+  if (S < 12)
+  {
+    if (V > 78)
+      return C_PUTIH;
+    if (V > 28)
+      return C_ABU;
+    return C_HITAM;
+  }
+  // Coklat/oranye gelap
+  if ((H >= 10 && H < 35) && S < 55 && V < 65)
+    return C_COKLAT;
+
+  if (H < 12 || H >= 345)
+    return C_MERAH;
+  if (H < 25)
+    return C_ORANYE;
+  if (H < 45)
+    return C_KUNING;
+  if (H < 85)
+    return C_HIJAU;
+  if (H < 170)
+    return C_HIJAU; // cyan-hijau dikelompokkan hijau (umum pada pil)
+  if (H < 255)
+    return C_BIRU;
+  if (H < 320)
+    return C_UNGU;
+  return C_PINK;
+}
+
+static void make_color_label(ColorId c1, ColorId c2, char *out, size_t outSize)
+{
+  if (!out || outSize == 0)
+    return;
+  if (c2 == C_UNKNOWN || c2 == c1)
+  {
+    snprintf(out, outSize, "%s", COLOR_NAMES[c1]);
+  }
+  else
+  {
+    snprintf(out, outSize, "%s+%s", COLOR_NAMES[c1], COLOR_NAMES[c2]);
+  }
+}
 
 static const int BG_WIN = 31;     // jendela rata-rata latar lokal (piksel, ganjil). >= 3x diameter pil
 static const int DELTA = 12;      // selisih minimal (0-255) antara piksel dan latar lokal agar dianggap pil
@@ -107,6 +311,8 @@ static const int MIN_AREA = 100;  // blob lebih kecil dari ini = noise (untuk pi
 static const int MAX_AREA = 2500; // blob lebih besar dari ini = bukan pil (tangan/tepi tray) -> diabaikan
 static const int A_SINGLE = 330;  // luas 1 pil (piksel). 0 = otomatis (median luas blob). Sampel switch ~303-355px.
 static const int OPEN_ITERS = 1;  // jumlah iterasi opening 3x3 untuk bersihkan noise / pisah sentuhan tipis
+static const int CLOSE_ITERS = 2; // jumlah iterasi closing 3x3 untuk menutup celah pada mask warna
+static const int SAT_MIN = 38;    // saturasi minimum (max(R,G,B)-min) agar piksel dianggap berwarna obat
 static const int MAX_BLOBS = 256;
 
 struct CountParams
@@ -118,6 +324,8 @@ struct CountParams
   int maxArea;
   int aSingle;
   int openIters;
+  int closeIters;
+  int satMin;
 };
 
 static int get_query_int(httpd_req_t *req, const char *key, int def)
@@ -141,6 +349,8 @@ static CountParams get_params(httpd_req_t *req)
   p.maxArea = get_query_int(req, "max", MAX_AREA);
   p.aSingle = get_query_int(req, "as", A_SINGLE);
   p.openIters = get_query_int(req, "open", OPEN_ITERS);
+  p.closeIters = get_query_int(req, "close", CLOSE_ITERS);
+  p.satMin = get_query_int(req, "sat", SAT_MIN);
   if (p.bgWin < 3)
     p.bgWin = 3;
   if ((p.bgWin % 2) == 0)
@@ -157,6 +367,14 @@ static CountParams get_params(httpd_req_t *req)
     p.openIters = 0;
   if (p.openIters > 3)
     p.openIters = 3;
+  if (p.closeIters < 0)
+    p.closeIters = 0;
+  if (p.closeIters > 4)
+    p.closeIters = 4;
+  if (p.satMin < 10)
+    p.satMin = 10;
+  if (p.satMin > 120)
+    p.satMin = 120;
   return p;
 }
 
@@ -164,7 +382,22 @@ struct Blob
 {
   uint32_t area;
   uint16_t cx, cy;
+  uint16_t minx, miny, maxx, maxy;
+  uint32_t perimeter;
+  float solidity; // area / luas convex hull
 };
+
+static void classify_shape(const Blob &b, int aRef, char *out, size_t outSize);
+
+// Hanya bentuk obat yang dihitung. "bukan", "butiran", dan "unknown" dibuang.
+static bool shape_is_counted(const char *shape)
+{
+  if (!shape)
+    return false;
+  return strcmp(shape, "pil") == 0 ||
+         strcmp(shape, "tablet") == 0 ||
+         strcmp(shape, "kapsul") == 0;
+}
 
 static void *buf_alloc(size_t n)
 {
@@ -177,21 +410,201 @@ static void *buf_alloc(size_t n)
   return malloc(n);
 }
 
+// ===== Morfologi 3x3 sederhana (cross) =====
+static void morph_dilate3(const uint8_t *src, uint8_t *dst, int w, int h)
+{
+  for (int y = 0; y < h; y++)
+  {
+    for (int x = 0; x < w; x++)
+    {
+      size_t i = (size_t)y * w + x;
+      if (x == 0 || y == 0 || x == w - 1 || y == h - 1)
+      {
+        dst[i] = 0;
+        continue;
+      }
+      dst[i] = (src[i] || src[i - 1] || src[i + 1] || src[i - w] || src[i + w]) ? 1 : 0;
+    }
+  }
+}
+
+static void morph_erode3(const uint8_t *src, uint8_t *dst, int w, int h)
+{
+  for (int y = 0; y < h; y++)
+  {
+    for (int x = 0; x < w; x++)
+    {
+      size_t i = (size_t)y * w + x;
+      if (x == 0 || y == 0 || x == w - 1 || y == h - 1)
+      {
+        dst[i] = 0;
+        continue;
+      }
+      dst[i] = (src[i] && src[i - 1] && src[i + 1] && src[i - w] && src[i + w]) ? 1 : 0;
+    }
+  }
+}
+
+// Tutup lubang kecil di dalam foreground: flood-fill latar dari tepi ROI,
+// lalu piksel latar yang tidak tersentuh dianggap lubang dan diisi.
+static void fill_holes(uint8_t *mask, uint8_t *visited, uint32_t *stack, int w, int h)
+{
+  const size_t total = (size_t)w * h;
+  memset(visited, 0, total);
+  int sp = 0;
+  for (int x = 0; x < w; x++)
+  {
+    if (mask[x] == 0 && !visited[x])
+    {
+      visited[x] = 1;
+      stack[sp++] = (uint32_t)x;
+    }
+    size_t b = (size_t)(h - 1) * w + x;
+    if (mask[b] == 0 && !visited[b])
+    {
+      visited[b] = 1;
+      stack[sp++] = (uint32_t)b;
+    }
+  }
+  for (int y = 0; y < h; y++)
+  {
+    size_t l = (size_t)y * w;
+    size_t r = l + w - 1;
+    if (mask[l] == 0 && !visited[l])
+    {
+      visited[l] = 1;
+      stack[sp++] = (uint32_t)l;
+    }
+    if (mask[r] == 0 && !visited[r])
+    {
+      visited[r] = 1;
+      stack[sp++] = (uint32_t)r;
+    }
+  }
+  while (sp > 0)
+  {
+    uint32_t cur = stack[--sp];
+    int cx = (int)(cur % (uint32_t)w);
+    int cy = (int)(cur / (uint32_t)w);
+    if (cx + 1 < w && mask[cur + 1] == 0 && !visited[cur + 1])
+    {
+      visited[cur + 1] = 1;
+      stack[sp++] = cur + 1;
+    }
+    if (cx > 0 && mask[cur - 1] == 0 && !visited[cur - 1])
+    {
+      visited[cur - 1] = 1;
+      stack[sp++] = cur - 1;
+    }
+    if (cy + 1 < h && mask[cur + w] == 0 && !visited[cur + w])
+    {
+      visited[cur + w] = 1;
+      stack[sp++] = cur + w;
+    }
+    if (cy > 0 && mask[cur - w] == 0 && !visited[cur - w])
+    {
+      visited[cur - w] = 1;
+      stack[sp++] = cur - w;
+    }
+  }
+  for (size_t i = 0; i < total; i++)
+  {
+    if (mask[i] == 0 && !visited[i])
+      mask[i] = 1;
+  }
+}
+
+// ===== Convex hull area (monotone chain) untuk solidity =====
+// ROI QVGA <= 255 px per sisi, jadi titik bisa dikemas dalam uint16_t: (x<<8)|y.
+static inline uint16_t pack_pt(int x, int y)
+{
+  return (uint16_t)((x << 8) | y);
+}
+
+static inline int32_t hull_cross(uint16_t a, uint16_t b, uint16_t c)
+{
+  int ax = a >> 8, ay = a & 0xFF;
+  int bx = b >> 8, by = b & 0xFF;
+  int cx = c >> 8, cy = c & 0xFF;
+  return (int32_t)(bx - ax) * (cy - ay) - (int32_t)(by - ay) * (cx - ax);
+}
+
+static inline int64_t hull_cross_origin(uint16_t a, uint16_t b)
+{
+  int ax = a >> 8, ay = a & 0xFF;
+  int bx = b >> 8, by = b & 0xFF;
+  return (int64_t)ax * by - (int64_t)ay * bx;
+}
+
+static void sort_u16(uint16_t *a, int n)
+{
+  for (int i = 1; i < n; i++)
+  {
+    uint16_t v = a[i];
+    int j = i - 1;
+    while (j >= 0 && a[j] > v)
+    {
+      a[j + 1] = a[j];
+      j--;
+    }
+    a[j + 1] = v;
+  }
+}
+
+// p = titik (akan diurutkan), buf = ruang 2*n untuk lower/upper hull.
+static float convex_hull_area(uint16_t *p, int n, uint16_t *buf)
+{
+  if (n < 3)
+    return 0.0f;
+  sort_u16(p, n);
+
+  int m = 0;
+  for (int i = 0; i < n; i++)
+  {
+    while (m >= 2 && hull_cross(buf[m - 2], buf[m - 1], p[i]) <= 0)
+      m--;
+    buf[m++] = p[i];
+  }
+  const int lowerLen = m;
+
+  uint16_t *up = buf + n;
+  int t = 0;
+  for (int i = n - 1; i >= 0; i--)
+  {
+    while (t >= 2 && hull_cross(up[t - 2], up[t - 1], p[i]) <= 0)
+      t--;
+    up[t++] = p[i];
+  }
+
+  int64_t area2 = 0;
+  for (int i = 0; i + 1 < lowerLen; i++)
+    area2 += hull_cross_origin(buf[i], buf[i + 1]);
+  for (int i = 0; i + 1 < t; i++)
+    area2 += hull_cross_origin(up[i], up[i + 1]);
+  if (area2 < 0)
+    area2 = -area2;
+  return (float)area2 / 2.0f;
+}
+
 // gray: buffer grayscale ROI ukuran w*h. maskOut (opsional, w*h): 255 = foreground hasil segmentasi.
+
 static int count_core(const uint8_t *gray, int w, int h, const CountParams &p,
-                      Pt *pts, int maxPts, uint8_t *maskOut, int *nBlobsOut)
+                      const uint8_t *colorMask, Pt *pts, int maxPts,
+                      uint8_t *maskOut, int *nBlobsOut)
 {
   const size_t total = (size_t)w * h;
   uint32_t *integ = (uint32_t *)buf_alloc((size_t)(w + 1) * (h + 1) * sizeof(uint32_t));
   uint8_t *mask = (uint8_t *)buf_alloc(total);
   uint8_t *tmp = (uint8_t *)buf_alloc(total);
   uint32_t *stack = (uint32_t *)buf_alloc(total * sizeof(uint32_t));
-  if (!integ || !mask || !tmp || !stack)
+  uint16_t *hull = (uint16_t *)buf_alloc(total * sizeof(uint16_t));
+  if (!integ || !mask || !tmp || !stack || !hull)
   {
     free(integ);
     free(mask);
     free(tmp);
     free(stack);
+    free(hull);
     return -1;
   }
 
@@ -223,90 +636,156 @@ static int count_core(const uint8_t *gray, int w, int h, const CountParams &p,
       int mean = (int)(s / (uint32_t)((x2 - x1 + 1) * (y2 - y1 + 1)));
       int g = gray[(size_t)y * w + x];
       int diff = p.fgLight ? (g - mean) : (mean - g);
-      mask[(size_t)y * w + x] = diff > p.delta ? 1 : 0;
+      size_t i = (size_t)y * w + x;
+      // Gabungkan mask kecerahan dengan mask warna (tablet kuning terang
+      // punya kontras luminans kecil tapi saturasi jelas).
+      mask[i] = (diff > p.delta || (colorMask && colorMask[i])) ? 1 : 0;
     }
   }
 
-  // 3) opening 3x3 silang (erosi lalu dilasi): hapus bintik & pisahkan butir yang menempel tipis
-  // Bisa diulang (openIters) lewat UI untuk kondisi noise/menempel.
+  // 3) Morfologi: closing menutup celah, opening membuang noise, lalu fill holes.
+  // Tanpa ini tablet kuning hanya jadi lengkung tipis dan terbaca sebagai kapsul.
+  for (int it = 0; it < p.closeIters; it++)
+  {
+    morph_dilate3(mask, tmp, w, h);
+    morph_erode3(tmp, mask, w, h);
+  }
   for (int it = 0; it < p.openIters; it++)
   {
-    // erosi
-    for (int y = 0; y < h; y++)
-      for (int x = 0; x < w; x++)
-      {
-        size_t i = (size_t)y * w + x;
-        if (x == 0 || y == 0 || x == w - 1 || y == h - 1)
-        {
-          tmp[i] = 0;
-          continue;
-        }
-        bool v = mask[i] && mask[i - 1] && mask[i + 1] && mask[i - w] && mask[i + w];
-        tmp[i] = v ? 1 : 0;
-      }
-    // dilasi
-    for (int y = 0; y < h; y++)
-      for (int x = 0; x < w; x++)
-      {
-        size_t i = (size_t)y * w + x;
-        bool v = tmp[i] ||
-                 (x > 0 && tmp[i - 1]) || (x < w - 1 && tmp[i + 1]) ||
-                 (y > 0 && tmp[i - w]) || (y < h - 1 && tmp[i + w]);
-        mask[i] = v ? 1 : 0;
-      }
+    morph_erode3(mask, tmp, w, h);
+    morph_dilate3(tmp, mask, w, h);
   }
+  fill_holes(mask, tmp, stack, w, h);
+
   if (maskOut)
     for (size_t i = 0; i < total; i++)
       maskOut[i] = mask[i] ? 255 : 0;
 
-  // 4) connected components (4-tetangga), kumpulkan luas + centroid
+  // 4) connected components (8-tetangga), kumpulkan luas + centroid + bentuk
   static Blob blobs[MAX_BLOBS];
   int nb = 0;
   for (int y = 0; y < h; y++)
     for (int x = 0; x < w; x++)
     {
       size_t start = (size_t)y * w + x;
-      if (!mask[start])
+      if (mask[start] != 1)
         continue;
       uint32_t area = 0, sx = 0, sy = 0;
+      uint16_t minx = (uint16_t)x, maxx = (uint16_t)x, miny = (uint16_t)y, maxy = (uint16_t)y;
+      uint32_t perimeter = 0;
+      int hullN = 0;
       int sp = 0;
       stack[sp++] = (uint32_t)start;
-      mask[start] = 0;
+      mask[start] = 2; // visited
       while (sp > 0)
       {
         uint32_t cur = stack[--sp];
-        int cx = cur % w, cy = cur / w;
+        int cx = (int)(cur % (uint32_t)w);
+        int cy = (int)(cur / (uint32_t)w);
         area++;
-        sx += cx;
-        sy += cy;
-        if (cx + 1 < w && mask[cur + 1])
+        sx += (uint32_t)cx;
+        sy += (uint32_t)cy;
+        if (cx < minx)
+          minx = (uint16_t)cx;
+        if (cx > maxx)
+          maxx = (uint16_t)cx;
+        if (cy < miny)
+          miny = (uint16_t)cy;
+        if (cy > maxy)
+          maxy = (uint16_t)cy;
+
+        // Perimeter 4-neighborhood (edge count), robust walau flood fill 8-neighborhood.
+        bool edge = false;
+        if (cx == 0 || mask[cur - 1] == 0)
         {
-          mask[cur + 1] = 0;
+          perimeter++;
+          edge = true;
+        }
+        if (cx == w - 1 || mask[cur + 1] == 0)
+        {
+          perimeter++;
+          edge = true;
+        }
+        if (cy == 0 || mask[cur - (uint32_t)w] == 0)
+        {
+          perimeter++;
+          edge = true;
+        }
+        if (cy == h - 1 || mask[cur + (uint32_t)w] == 0)
+        {
+          perimeter++;
+          edge = true;
+        }
+
+        // Kumpulkan titik tepi untuk convex hull -> solidity.
+        if (edge && w < 256 && h < 256 && hullN < (int)total / 3)
+          hull[hullN++] = pack_pt(cx, cy);
+
+        if (cx + 1 < w && mask[cur + 1] == 1)
+        {
+          mask[cur + 1] = 2;
           stack[sp++] = cur + 1;
         }
-        if (cx > 0 && mask[cur - 1])
+        if (cx > 0 && mask[cur - 1] == 1)
         {
-          mask[cur - 1] = 0;
+          mask[cur - 1] = 2;
           stack[sp++] = cur - 1;
         }
-        if (cy + 1 < h && mask[cur + w])
+        if (cy + 1 < h && mask[cur + (uint32_t)w] == 1)
         {
-          mask[cur + w] = 0;
-          stack[sp++] = cur + w;
+          mask[cur + (uint32_t)w] = 2;
+          stack[sp++] = cur + (uint32_t)w;
         }
-        if (cy > 0 && mask[cur - w])
+        if (cy > 0 && mask[cur - (uint32_t)w] == 1)
         {
-          mask[cur - w] = 0;
-          stack[sp++] = cur - w;
+          mask[cur - (uint32_t)w] = 2;
+          stack[sp++] = cur - (uint32_t)w;
+        }
+        // 8-connectivity: sambungkan diagonal agar blob pil tidak mudah pecah
+        if (cx + 1 < w && cy + 1 < h && mask[cur + 1 + (uint32_t)w] == 1)
+        {
+          mask[cur + 1 + (uint32_t)w] = 2;
+          stack[sp++] = cur + 1 + (uint32_t)w;
+        }
+        if (cx > 0 && cy + 1 < h && mask[cur - 1 + (uint32_t)w] == 1)
+        {
+          mask[cur - 1 + (uint32_t)w] = 2;
+          stack[sp++] = cur - 1 + (uint32_t)w;
+        }
+        if (cx + 1 < w && cy > 0 && mask[cur + 1 - (uint32_t)w] == 1)
+        {
+          mask[cur + 1 - (uint32_t)w] = 2;
+          stack[sp++] = cur + 1 - (uint32_t)w;
+        }
+        if (cx > 0 && cy > 0 && mask[cur - 1 - (uint32_t)w] == 1)
+        {
+          mask[cur - 1 - (uint32_t)w] = 2;
+          stack[sp++] = cur - 1 - (uint32_t)w;
         }
       }
       if (area < (uint32_t)p.minArea || area > (uint32_t)p.maxArea)
         continue;
+
+      float solidity = 0.0f;
+      if (hullN >= 3 && w < 256 && h < 256 && hullN <= (int)total / 3)
+      {
+        float hullArea = convex_hull_area(hull, hullN, hull + hullN);
+        if (hullArea < (float)area)
+          hullArea = (float)area; // jaga pembagian
+        solidity = hullArea > 0.0f ? (float)area / hullArea : 0.0f;
+      }
+
       if (nb < MAX_BLOBS)
       {
         blobs[nb].area = area;
         blobs[nb].cx = (uint16_t)(sx / area);
         blobs[nb].cy = (uint16_t)(sy / area);
+        blobs[nb].minx = minx;
+        blobs[nb].miny = miny;
+        blobs[nb].maxx = maxx;
+        blobs[nb].maxy = maxy;
+        blobs[nb].perimeter = perimeter;
+        blobs[nb].solidity = solidity;
         nb++;
       }
     }
@@ -360,21 +839,97 @@ static int count_core(const uint8_t *gray, int w, int h, const CountParams &p,
   }
   if (aRef < 1)
     aRef = 1;
+
+  // 5b) Gabungkan blob pecah (satu tablet terdeteksi jadi 2 bagian kecil berdekatan).
+  // Hanya aktif saat mode auto (as=0) untuk menghindari menggabung dua pil nyata saat as manual.
+  if (p.aSingle <= 0 && nb > 1)
+  {
+    int mergeDist = (int)sqrtf((float)aRef) + 6; // kira-kira diameter pil
+    if (mergeDist < 10)
+      mergeDist = 10;
+    if (mergeDist > 40)
+      mergeDist = 40;
+    for (int i = 0; i < nb; i++)
+    {
+      if (blobs[i].area == 0)
+        continue;
+      for (int j = i + 1; j < nb; j++)
+      {
+        if (blobs[j].area == 0)
+          continue;
+        int dx = (int)blobs[i].cx - (int)blobs[j].cx;
+        int dy = (int)blobs[i].cy - (int)blobs[j].cy;
+        int d2 = dx * dx + dy * dy;
+        if (d2 > mergeDist * mergeDist)
+          continue;
+        uint32_t combined = blobs[i].area + blobs[j].area;
+        // Gabung hanya jika gabungan masih menyerupai 1 pil (bukan 2 pil menempel).
+        if (combined <= (uint32_t)(aRef + aRef / 3))
+        {
+          uint32_t a1 = blobs[i].area;
+          uint32_t a2 = blobs[j].area;
+          blobs[i].cx = (uint16_t)((blobs[i].cx * a1 + blobs[j].cx * a2) / combined);
+          blobs[i].cy = (uint16_t)((blobs[i].cy * a1 + blobs[j].cy * a2) / combined);
+          blobs[i].area = combined;
+          blobs[j].area = 0; // tandai terhapus
+        }
+      }
+    }
+    // kompakkan array blobs
+    int m = 0;
+    for (int i = 0; i < nb; i++)
+    {
+      if (blobs[i].area == 0)
+        continue;
+      if (m != i)
+        blobs[m] = blobs[i];
+      m++;
+    }
+    nb = m;
+  }
+
   Serial.printf("aRef=%d (as=%d)\n", aRef, p.aSingle);
 
-  // 6) jumlah = sum round(area / aRef), minimal 1 per blob
+  // 6) jumlah = sum round(area / aRef), minimal 1 per blob.
+  // Blob yang terklasifikasi "bukan" / "butiran" / "unknown" tidak dihitung.
+  // Gunakan ambang lebih konservatif (butuh ~1.7x untuk dihitung 2) agar tablet tunggal
+  // tidak gampang terhitung ganda saat area sedikit membesar.
   int count = 0;
   for (int i = 0; i < nb; i++)
   {
-    int n = (int)((blobs[i].area + (uint32_t)aRef / 2) / (uint32_t)aRef);
-    if (n < 1)
-      n = 1;
-    count += n;
+    char shape[16];
+    classify_shape(blobs[i], aRef, shape, sizeof(shape));
+    bool counted = shape_is_counted(shape);
+
+    int n = 0;
+    if (counted)
+    {
+      n = (int)((blobs[i].area * 10 + (uint32_t)aRef * 3) / ((uint32_t)aRef * 10)); // floor(area/aRef + 0.3)
+      if (n < 1)
+        n = 1;
+      count += n;
+    }
+
     if (pts && i < maxPts)
     {
       pts[i].x = blobs[i].cx;
       pts[i].y = blobs[i].cy;
-      pts[i].n = (uint16_t)n;
+      pts[i].n = (uint16_t)n; // 0 = tidak dihitung
+      strncpy(pts[i].shape, shape, sizeof(pts[i].shape) - 1);
+      pts[i].shape[sizeof(pts[i].shape) - 1] = '\0';
+
+      // Metrik bentuk untuk kalibrasi threshold (bisa dilihat di Serial Monitor).
+      const float bw = (float)(blobs[i].maxx - blobs[i].minx + 1);
+      const float bh = (float)(blobs[i].maxy - blobs[i].miny + 1);
+      const float longSide = bw > bh ? bw : bh;
+      const float shortSide = bw > bh ? bh : bw;
+      const float aspect = shortSide > 0.0f ? longSide / shortSide : 99.0f;
+      const float extent = (bw * bh > 0.0f) ? ((float)blobs[i].area / (bw * bh)) : 0.0f;
+      const float perim = blobs[i].perimeter > 0 ? (float)blobs[i].perimeter : 1.0f;
+      const float circ = (4.0f * 3.1415926f * (float)blobs[i].area) / (perim * perim);
+      const float areaRatio = (aRef > 0) ? ((float)blobs[i].area / (float)aRef) : 1.0f;
+      Serial.printf("  blob %d: area=%lu w=%.0f h=%.0f aspect=%.2f extent=%.2f circ=%.2f solid=%.2f ratio=%.2f -> %s (n=%d)\n",
+                    i, (unsigned long)blobs[i].area, bw, bh, aspect, extent, circ, blobs[i].solidity, areaRatio, shape, n);
     }
   }
   if (nBlobsOut)
@@ -384,6 +939,7 @@ static int count_core(const uint8_t *gray, int w, int h, const CountParams &p,
   free(mask);
   free(tmp);
   free(stack);
+  free(hull);
   return count;
 }
 
@@ -410,44 +966,275 @@ static bool roi_rect(const camera_fb_t *fb, int *x0, int *y0, int *w, int *h)
   return true;
 }
 
+static ColorId sample_patch_color(const camera_fb_t *fb, int cx, int cy, int r)
+{
+  uint32_t sr = 0, sg = 0, sb = 0;
+  int n = 0;
+  for (int dy = -r; dy <= r; dy++)
+  {
+    int y = cy + dy;
+    if (y < 0 || y >= (int)fb->height)
+      continue;
+    for (int dx = -r; dx <= r; dx++)
+    {
+      int x = cx + dx;
+      if (x < 0 || x >= (int)fb->width)
+        continue;
+      Rgb c = frame_rgb_at(fb, x, y);
+      sr += c.r;
+      sg += c.g;
+      sb += c.b;
+      n++;
+    }
+  }
+  if (n <= 0)
+    return C_UNKNOWN;
+  return classify_rgb((uint8_t)(sr / n), (uint8_t)(sg / n), (uint8_t)(sb / n));
+}
+
+static void sample_blob_color_label(const camera_fb_t *fb, int cx, int cy, char *out, size_t outSize)
+{
+  // Untuk pil 2 warna (mis. atas pink, bawah putih / kiri-kanan), ambil 5 sampel:
+  // tengah, atas, bawah, kiri, kanan. Jika ada 2 warna dominan berbeda, hasilkan "warna1+warna2".
+  if (!out || outSize == 0)
+    return;
+  out[0] = '\0';
+
+  const int r = 2;
+  const int d = 4; // offset sampel dari centroid
+  ColorId samples[5];
+  samples[0] = sample_patch_color(fb, cx, cy, r);
+  samples[1] = sample_patch_color(fb, cx, cy - d, r); // atas
+  samples[2] = sample_patch_color(fb, cx, cy + d, r); // bawah
+  samples[3] = sample_patch_color(fb, cx - d, cy, r); // kiri
+  samples[4] = sample_patch_color(fb, cx + d, cy, r); // kanan
+
+  // Hitung frekuensi warna (kecuali UNKNOWN)
+  uint8_t freq[C_COUNT] = {0};
+  int total = 0;
+  for (int i = 0; i < 5; i++)
+  {
+    if (samples[i] < C_COUNT && samples[i] != C_UNKNOWN)
+    {
+      freq[samples[i]]++;
+      total++;
+    }
+  }
+
+  if (total == 0)
+  {
+    snprintf(out, outSize, "%s", COLOR_NAMES[C_UNKNOWN]);
+    return;
+  }
+
+  // Cari warna dominan pertama dan kedua
+  int first = -1;
+  int second = -1;
+  for (int i = 0; i < C_COUNT; i++)
+  {
+    if (freq[i] == 0)
+      continue;
+    if (first < 0 || freq[i] > freq[first])
+    {
+      second = first;
+      first = i;
+    }
+    else if (second < 0 || freq[i] > freq[second])
+    {
+      second = i;
+    }
+  }
+
+  if (first < 0)
+  {
+    snprintf(out, outSize, "%s", COLOR_NAMES[C_UNKNOWN]);
+    return;
+  }
+
+  // Anggap dua warna hanya jika warna kedua cukup kuat (bukan noise sampling)
+  if (second >= 0 && freq[second] >= 2)
+  {
+    ColorId a = (ColorId)first;
+    ColorId b = (ColorId)second;
+    if ((int)a > (int)b)
+    {
+      ColorId t = a;
+      a = b;
+      b = t;
+    }
+    make_color_label(a, b, out, outSize);
+  }
+  else
+  {
+    make_color_label((ColorId)first, C_UNKNOWN, out, outSize);
+  }
+}
+
+static void classify_shape(const Blob &b, int aRef, char *out, size_t outSize)
+{
+  if (!out || outSize == 0)
+    return;
+  out[0] = '\0';
+
+  const float w = (float)(b.maxx - b.minx + 1);
+  const float h = (float)(b.maxy - b.miny + 1);
+  const float longSide = w > h ? w : h;
+  const float shortSide = w > h ? h : w;
+  const float aspect = (shortSide > 0.0f) ? (longSide / shortSide) : 99.0f;
+  const float bboxArea = w * h;
+  const float extent = (bboxArea > 0.0f) ? ((float)b.area / bboxArea) : 0.0f;
+  const float perim = b.perimeter > 0 ? (float)b.perimeter : 1.0f;
+  // Circularity (4*pi*A/P^2). Dengan perimeter grid, bulatan kecil bisa >1.0.
+  const float circ = (4.0f * 3.1415926f * (float)b.area) / (perim * perim);
+
+  // Ukuran relatif HANYA dipakai untuk membedakan tablet vs pil, bukan untuk membuang objek.
+  // Blob sudah melewati filter minArea di count_core, jadi pil kecil tetap sah dihitung.
+  const float areaRatio = (aRef > 0) ? ((float)b.area / (float)aRef) : 1.0f;
+  const float solidity = b.solidity; // area / luas convex hull
+
+  // Solidity rendah menandakan blob tipis/lengkung (mask belum utuh) -> bukan obat utuh.
+  // Ini mencegah lengkung "(" terbaca sebagai kapsul.
+  if (solidity > 0.0f && solidity < 0.55f)
+  {
+    snprintf(out, outSize, "bukan");
+    return;
+  }
+
+  // - kapsul: lonjong kuat DAN padat
+  // - tablet: bulat/oval, utuh, ukuran mendekati acuan
+  // - pil: bulat/lonjong sedang, boleh lebih kecil dari acuan
+  // - butiran: sangat kecil DAN bentuknya tidak menyerupai obat
+  // - bukan: bentuk menyimpang
+  if (aspect >= 1.80f && solidity >= 0.65f && extent >= 0.45f && circ >= 0.25f && circ <= 0.95f)
+  {
+    snprintf(out, outSize, "kapsul");
+    return;
+  }
+
+  if (aspect <= 1.35f)
+  {
+    if (circ >= 0.72f && extent >= 0.62f && solidity >= 0.75f && areaRatio >= 0.75f)
+      snprintf(out, outSize, "tablet");
+    else if (circ >= 0.45f && extent >= 0.45f && solidity >= 0.60f)
+      snprintf(out, outSize, "pil");
+    else if (areaRatio < 0.40f && (circ < 0.45f || extent < 0.45f))
+      snprintf(out, outSize, "butiran");
+    else
+      snprintf(out, outSize, "bukan");
+    return;
+  }
+
+  if (aspect <= 1.80f)
+  {
+    if (circ >= 0.45f && extent >= 0.50f && solidity >= 0.60f)
+      snprintf(out, outSize, "pil");
+    else if (areaRatio < 0.40f)
+      snprintf(out, outSize, "butiran");
+    else
+      snprintf(out, outSize, "bukan");
+    return;
+  }
+
+  snprintf(out, outSize, "bukan");
+}
+
 // pts: centroid blob dalam koordinat frame. nBlobs: jumlah blob terfilter. maskOut (opsional): buffer w*h hasil segmentasi.
 static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts, const CountParams &p,
-                       int *nBlobs = NULL, uint8_t *maskOut = NULL)
+                       int *nBlobs = NULL, uint8_t *maskOut = NULL, ColorCountMap *colorCounts = NULL, ColorCountMap *shapeCounts = NULL)
 {
+  static Pt internalPts[MAX_BLOBS];
   int x0, y0, w, h;
   if (nBlobs)
     *nBlobs = 0;
+  color_count_reset(colorCounts);
+  color_count_reset(shapeCounts);
   if (!roi_rect(fb, &x0, &y0, &w, &h))
     return -1;
 
-  uint8_t *gray = (uint8_t *)buf_alloc((size_t)w * h);
-  if (!gray)
+  const size_t roiTotal = (size_t)w * h;
+  uint8_t *gray = (uint8_t *)buf_alloc(roiTotal);
+  uint8_t *colorMask = (uint8_t *)buf_alloc(roiTotal);
+  if (!gray || !colorMask)
   {
+    free(gray);
+    free(colorMask);
     Serial.println("count_pills: out of memory");
     return -1;
   }
   for (int y = 0; y < h; y++)
+  {
     for (int x = 0; x < w; x++)
-      gray[(size_t)y * w + x] = pixel_gray(fb, x0 + x, y0 + y);
+    {
+      size_t i = (size_t)y * w + x;
+      gray[i] = pixel_gray(fb, x0 + x, y0 + y);
+      colorMask[i] = pixel_is_pill_color(fb, x0 + x, y0 + y, p.satMin) ? 1 : 0;
+    }
+  }
+
+  // Selalu kumpulkan centroid blob agar warna bisa dihitung meski caller tidak minta pts.
+  Pt *outPts = pts ? pts : internalPts;
+  int outMax = pts ? maxPts : MAX_BLOBS;
 
   int nb = 0;
-  int count = count_core(gray, w, h, p, pts, maxPts, maskOut, &nb);
+  int count = count_core(gray, w, h, p, colorMask, outPts, outMax, maskOut, &nb);
   free(gray);
+  free(colorMask);
   if (count < 0)
   {
     Serial.println("count_pills: out of memory");
     return -1;
   }
-  int drawN = nb < maxPts ? nb : maxPts;
-  for (int i = 0; i < drawN; i++)
+
+  int nStored = nb < outMax ? nb : outMax;
+  for (int i = 0; i < nStored; i++)
   {
-    pts[i].x += x0;
-    pts[i].y += y0;
+    outPts[i].x += x0;
+    outPts[i].y += y0;
+    if (outPts[i].shape[0] == '\0')
+      strncpy(outPts[i].shape, "unknown", sizeof(outPts[i].shape) - 1);
+
+    // Objek bukan obat tidak ikut dihitung, tidak masuk rekap warna/bentuk.
+    if (outPts[i].n == 0 || !shape_is_counted(outPts[i].shape))
+    {
+      strncpy(outPts[i].color, "unknown", sizeof(outPts[i].color) - 1);
+      outPts[i].color[sizeof(outPts[i].color) - 1] = '\0';
+      continue;
+    }
+
+    sample_blob_color_label(fb, outPts[i].x, outPts[i].y, outPts[i].color, sizeof(outPts[i].color));
+    if (colorCounts)
+    {
+      // Gunakan estimasi jumlah pil pada blob (n) agar blob nempel tetap terhitung per warna.
+      color_count_add(colorCounts, outPts[i].color, outPts[i].n);
+    }
+    if (shapeCounts)
+    {
+      color_count_add(shapeCounts, outPts[i].shape, outPts[i].n);
+    }
   }
+
   if (nBlobs)
     *nBlobs = nb;
   Serial.printf("count=%d (blob=%d, fg=%d, delta=%d, bg=%d, min=%d, max=%d, as=%d, open=%d)\n",
                 count, nb, p.fgLight ? 1 : 0, p.delta, p.bgWin, p.minArea, p.maxArea, p.aSingle, p.openIters);
+  if (colorCounts && colorCounts->n > 0)
+  {
+    Serial.print("colors:");
+    for (int i = 0; i < colorCounts->n; i++)
+    {
+      Serial.printf(" %s=%u", colorCounts->items[i].name, (unsigned)colorCounts->items[i].count);
+    }
+    Serial.println();
+  }
+  if (shapeCounts && shapeCounts->n > 0)
+  {
+    Serial.print("shapes:");
+    for (int i = 0; i < shapeCounts->n; i++)
+    {
+      Serial.printf(" %s=%u", shapeCounts->items[i].name, (unsigned)shapeCounts->items[i].count);
+    }
+    Serial.println();
+  }
   return count;
 }
 
@@ -639,7 +1426,9 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <div>
           <p class="readout-label">Jumlah pil</p>
           <p class="readout-value" id="count">-</p>
-          <p class="readout-meta">Hasil median dari frame yang dipilih</p>
+          <p class="readout-meta">Auto-update tiap 2 detik · tombol Hitung tetap bisa dipakai</p>
+          <p class="readout-meta" id="colorCounts">Warna: -</p>
+          <p class="readout-meta" id="shapeCounts">Bentuk: -</p>
         </div>
         <button id="countBtn" class="btn btn-primary" type="button">Hitung</button>
       </div>
@@ -649,6 +1438,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <a class="btn btn-secondary" href="/jpg" target="_blank">Ambil foto</a>
         <a class="btn btn-secondary" id="debugLink" href="/debug?fg=0" target="_blank">Debug</a>
         <a class="btn btn-secondary" id="maskLink" href="/mask?fg=0" target="_blank">Mask</a>
+        <button id="asAutoBtn" class="btn btn-secondary" type="button">AS Auto</button>
       </div>
 
       <div class="params">
@@ -663,9 +1453,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
             <input id="delta" type="number" value="12">
           </div>
           <div class="field">
-            <label for="as">A_SINGLE <span class="hint">luas 1 pil · 0 = auto</span></label>
+            <label for="as">A_SINGLE <span class="hint">luas 1 pil</span></label>
             <input id="as" type="number" value="330">
-            <button id="asAutoBtn" class="btn btn-secondary" type="button">Auto</button>
           </div>
           <div class="field">
             <label for="minA">MIN_AREA <span class="hint">abaikan blob kecil</span></label>
@@ -690,7 +1479,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
         </div>
       </div>
 
-      <p class="note">Kotak hijau adalah ROI. Jika gambar tidak muncul, periksa mapping pin kamera.</p>
+      <p class="note">Kotak hijau adalah ROI. Mask menggabungkan kecerahan dan warna; objek bukan pil/tablet/kapsul tidak dihitung. Debug warna: /mask?stage=color, mask mentah: /mask?close=0&amp;open=0. Jika gambar tidak muncul, periksa mapping pin kamera.</p>
     </div>
   </div>
   <script>
@@ -722,12 +1511,61 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     });
     ['fg','delta','as','minA','maxA','bg','openN','frames'].forEach(id => document.getElementById(id).addEventListener('change', syncLinks));
     syncLinks();
-    document.getElementById('countBtn').addEventListener('click', async function () {
+    let countingBusy = false;
+
+    async function updateCount(showLoading) {
+      if (countingBusy) return;
+      countingBusy = true;
       const el = document.getElementById('count');
-      el.textContent = '...';
-      try { el.textContent = await fetch('/count?' + q()).then(r => r.text()); }
-      catch (e) { el.textContent = 'err'; }
+      const colorEl = document.getElementById('colorCounts');
+      const shapeEl = document.getElementById('shapeCounts');
+      if (showLoading) {
+        el.textContent = '...';
+        colorEl.textContent = 'Warna: ...';
+        shapeEl.textContent = 'Bentuk: ...';
+      }
+      try {
+        const r = await fetch('/count.json?' + q());
+        const data = await r.json();
+        el.textContent = (data && typeof data.total !== 'undefined') ? data.total : '?';
+        const colors = (data && data.colors) ? data.colors : {};
+        const colorParts = Object.keys(colors).map(k => k + ': ' + colors[k]);
+        colorEl.textContent = 'Warna: ' + (colorParts.length ? colorParts.join(', ') : '-');
+        const shapes = (data && data.shapes) ? data.shapes : {};
+        const shapeParts = Object.keys(shapes).map(k => k + ': ' + shapes[k]);
+        shapeEl.textContent = 'Bentuk: ' + (shapeParts.length ? shapeParts.join(', ') : '-');
+      } catch (e) {
+        try {
+          el.textContent = await fetch('/count?' + q()).then(r => r.text());
+          colorEl.textContent = 'Warna: -';
+          shapeEl.textContent = 'Bentuk: -';
+        } catch (_) {
+          el.textContent = 'err';
+          colorEl.textContent = 'Warna: err';
+          shapeEl.textContent = 'Bentuk: err';
+        }
+      } finally {
+        countingBusy = false;
+      }
+    }
+
+    // Tombol tetap bisa dipakai kapan saja.
+    document.getElementById('countBtn').addEventListener('click', function () {
+      updateCount(true);
     });
+
+    // Auto-update ringan: hitung tiap 2 detik, tidak menyentuh loop stream.
+    // Jeda dipakai supaya ESP32 tidak kebanjiran request. Saat tab tidak aktif, skip.
+    const AUTO_INTERVAL_MS = 2000;
+    function scheduleAutoCount() {
+      setTimeout(async function () {
+        if (document.visibilityState === 'visible') {
+          await updateCount(false);
+        }
+        scheduleAutoCount();
+      }, AUTO_INTERVAL_MS);
+    }
+    scheduleAutoCount();
   </script>
 </body>
 </html>
@@ -785,6 +1623,7 @@ static int median_int(int *v, int n)
 
 static esp_err_t count_handler(httpd_req_t *req)
 {
+  // Endpoint lama (teks jumlah total) tetap dipertahankan agar kompatibel.
   CountParams p = get_params(req);
   int frames = get_query_int(req, "frames", 1);
   if (frames < 1)
@@ -822,6 +1661,72 @@ static esp_err_t count_handler(httpd_req_t *req)
   return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t count_json_handler(httpd_req_t *req)
+{
+  CountParams p = get_params(req);
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb)
+  {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  ColorCountMap colorCounts;
+  ColorCountMap shapeCounts;
+  color_count_reset(&colorCounts);
+  color_count_reset(&shapeCounts);
+  int n = count_pills(fb, NULL, 0, p, NULL, NULL, &colorCounts, &shapeCounts);
+  esp_camera_fb_return(fb);
+  if (n < 0)
+  {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  char buf[896];
+  int off = snprintf(buf, sizeof(buf), "{\"total\":%d,\"colors\":{", n);
+  bool first = true;
+  for (int i = 0; i < colorCounts.n; i++)
+  {
+    if (colorCounts.items[i].count == 0)
+      continue;
+    off += snprintf(buf + off, sizeof(buf) - off, "%s\"%s\":%u",
+                    first ? "" : ",", colorCounts.items[i].name, (unsigned)colorCounts.items[i].count);
+    if (off >= (int)sizeof(buf) - 48)
+      break;
+    first = false;
+  }
+  if (off < (int)sizeof(buf) - 2)
+    off += snprintf(buf + off, sizeof(buf) - off, "},\"shapes\":{");
+  first = true;
+  for (int i = 0; i < shapeCounts.n; i++)
+  {
+    if (shapeCounts.items[i].count == 0)
+      continue;
+    off += snprintf(buf + off, sizeof(buf) - off, "%s\"%s\":%u",
+                    first ? "" : ",", shapeCounts.items[i].name, (unsigned)shapeCounts.items[i].count);
+    if (off >= (int)sizeof(buf) - 16)
+      break;
+    first = false;
+  }
+  if (off < (int)sizeof(buf) - 2)
+  {
+    snprintf(buf + off, sizeof(buf) - off, "}}");
+  }
+  else
+  {
+    // buffer hampir penuh; tutup JSON secara aman
+    buf[sizeof(buf) - 3] = '}';
+    buf[sizeof(buf) - 2] = '}';
+    buf[sizeof(buf) - 1] = '\0';
+  }
+
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t mask_handler(httpd_req_t *req)
 {
   camera_fb_t *fb = esp_camera_fb_get();
@@ -839,7 +1744,37 @@ static esp_err_t mask_handler(httpd_req_t *req)
   }
   uint8_t *mask = (uint8_t *)buf_alloc((size_t)w * h);
   CountParams p = get_params(req);
-  int n = mask ? count_pills(fb, NULL, 0, p, NULL, mask) : -1;
+
+  // ?stage=color menampilkan mask warna mentah (tanpa kecerahan/morfologi).
+  bool colorStage = false;
+  char qs[128];
+  if (httpd_req_get_url_query_str(req, qs, sizeof(qs)) == ESP_OK)
+  {
+    char val[16];
+    if (httpd_query_key_value(qs, "stage", val, sizeof(val)) == ESP_OK &&
+        strcmp(val, "color") == 0)
+      colorStage = true;
+  }
+
+  int n = 0;
+  if (mask)
+  {
+    if (colorStage)
+    {
+      for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+          mask[(size_t)y * w + x] =
+              pixel_is_pill_color(fb, x0 + x, y0 + y, p.satMin) ? 255 : 0;
+    }
+    else
+    {
+      n = count_pills(fb, NULL, 0, p, NULL, mask);
+    }
+  }
+  else
+  {
+    n = -1;
+  }
   esp_camera_fb_return(fb);
   if (!mask || n < 0)
   {
@@ -881,6 +1816,8 @@ static esp_err_t debug_handler(httpd_req_t *req)
   int drawN = nb < 100 ? nb : 100;
   for (int i = 0; i < drawN; i++)
   {
+    if (pts[i].n == 0)
+      continue; // objek bukan pil/tablet/kapsul
     draw_dot(fb, pts[i].x, pts[i].y);
   }
 
@@ -998,6 +1935,12 @@ static void startCameraServer()
       .handler = count_handler,
       .user_ctx = NULL};
 
+  httpd_uri_t count_json_uri = {
+      .uri = "/count.json",
+      .method = HTTP_GET,
+      .handler = count_json_handler,
+      .user_ctx = NULL};
+
   httpd_uri_t mask_uri = {
       .uri = "/mask",
       .method = HTTP_GET,
@@ -1022,6 +1965,7 @@ static void startCameraServer()
     httpd_register_uri_handler(camera_httpd, &index_uri);
     httpd_register_uri_handler(camera_httpd, &jpg_uri);
     httpd_register_uri_handler(camera_httpd, &count_uri);
+    httpd_register_uri_handler(camera_httpd, &count_json_uri);
     httpd_register_uri_handler(camera_httpd, &debug_uri);
     httpd_register_uri_handler(camera_httpd, &mask_uri);
   }
@@ -1112,7 +2056,7 @@ static bool initCamera()
     // Penyesuaian awal yang umum; bisa diubah sesuai kebutuhan
     s->set_brightness(s, 0);     // -2 to 2
     s->set_contrast(s, 0);       // -2 to 2
-    s->set_saturation(s, -1);    // sedikit turun agar ukuran JPEG cenderung lebih kecil
+    s->set_saturation(s, 1);     // naikkan sedikit agar klasifikasi warna pil lebih jelas
     s->set_special_effect(s, 0); // 0 = no effect
     s->set_whitebal(s, 1);
     s->set_awb_gain(s, 1);
@@ -1199,6 +2143,9 @@ void setup()
   Serial.print("Hitung pil: http://");
   Serial.print(WiFi.localIP());
   Serial.println("/count");
+  Serial.print("Hitung pil (JSON+warna): http://");
+  Serial.print(WiFi.localIP());
+  Serial.println("/count.json");
   Serial.print("Mask: http://");
   Serial.print(WiFi.localIP());
   Serial.println("/mask");
