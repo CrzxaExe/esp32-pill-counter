@@ -38,14 +38,15 @@ static httpd_handle_t stream_httpd = NULL;
 static httpd_handle_t camera_httpd = NULL;
 
 // ====== Tuning hitung pil (/count) ======
-// Frame: QVGA 320x240 (nilai asli QQVGA 160x120). Sesuaikan ROI/area setelah ganti resolusi.
-static const int ROI_X = 16;      // batas kiri tray (piksel), dari 0
-static const int ROI_Y = 16;      // batas atas tray
-static const int ROI_W = 288;     // lebar ROI (0 = sampai tepi frame)
-static const int ROI_H = 208;     // tinggi ROI (0 = sampai tepi frame)
+// Frame: QVGA 320x240. ROI dituning berdasarkan tuning_roi_parameter_dan_kamera.md
+// (menghindari palang kiri dan pita gelap tepi kanan; pastikan semua pil ada di dalam ROI).
+static const int ROI_X = 54;        // batas kiri tray (piksel), dari 0
+static const int ROI_Y = 16;        // batas atas tray
+static const int ROI_W = 236;       // lebar ROI (0 = sampai tepi frame)
+static const int ROI_H = 216;       // tinggi ROI (0 = sampai tepi frame)
 static const bool FG_LIGHT = false; // default arah: true = pil lebih terang dari latar, false = lebih gelap (bisa diubah per-request: ?fg=0/1)
 // Parameter segmentasi (BG_WIN, DELTA, MIN_AREA, MAX_AREA, A_SINGLE) ada di blok "Inti penghitung" di bawah.
-#define LOCK_CAMERA 0              // 1 = kunci exposure/gain/white-balance (lihat initCamera) agar kontras stabil antar-frame
+#define LOCK_CAMERA 0 // 1 = kunci exposure/gain/white-balance (lihat initCamera) agar kontras stabil antar-frame
 
 // Ambil nilai grayscale (0-255) dari frame RGB565.
 // shortcut: konversi per-piksel saat dibutuhkan (tanpa buffer grayscale terpisah), cukup untuk QQVGA.
@@ -59,7 +60,6 @@ static inline uint8_t pixel_gray(const camera_fb_t *fb, size_t x, size_t y)
   return (uint8_t)((r * 30 + g * 59 + b * 11) / 100);
 }
 
-
 static void draw_dot(camera_fb_t *fb, int x, int y)
 {
   // Dot merah 5x5 di buffer RGB565.
@@ -69,9 +69,10 @@ static void draw_dot(camera_fb_t *fb, int x, int y)
     {
       int px = x + dx;
       int py = y + dy;
-      if (px < 0 || py < 0 || px >= (int)fb->width || py >= (int)fb->height) continue;
+      if (px < 0 || py < 0 || px >= (int)fb->width || py >= (int)fb->height)
+        continue;
       size_t i = ((size_t)py * fb->width + px) * 2;
-      fb->buf[i] = 0xF8;     // RGB565 red (max)
+      fb->buf[i] = 0xF8; // RGB565 red (max)
       fb->buf[i + 1] = 0x00;
     }
   }
@@ -93,30 +94,40 @@ static bool get_fg_param(httpd_req_t *req)
 }
 
 // ===== Inti penghitung (flatten latar lokal + opening + hitung per luas) =====
-struct Pt { uint16_t x; uint16_t y; uint16_t n; };   // n = estimasi jumlah pil pada blob ini
+struct Pt
+{
+  uint16_t x;
+  uint16_t y;
+  uint16_t n;
+}; // n = estimasi jumlah pil pada blob ini
 
-static const int BG_WIN    = 41;    // jendela rata-rata latar lokal (piksel, ganjil). >= 3x panjang butir
-static const int DELTA     = 12;    // selisih minimal (0-255) antara piksel dan latar lokal agar dianggap pil
-static const int MIN_AREA  = 50;    // blob lebih kecil dari ini = noise
-static const int MAX_AREA  = 8000;  // blob lebih besar dari ini = bukan pil (tangan/tepi tray) -> diabaikan
-static const int A_SINGLE  = 110;   // luas 1 pil pada QVGA (piksel). 0 = otomatis (median luas blob)
+static const int BG_WIN = 31;     // jendela rata-rata latar lokal (piksel, ganjil). >= 3x diameter pil
+static const int DELTA = 12;      // selisih minimal (0-255) antara piksel dan latar lokal agar dianggap pil
+static const int MIN_AREA = 100;  // blob lebih kecil dari ini = noise (untuk pil/switch; turunkan untuk butir kecil)
+static const int MAX_AREA = 2500; // blob lebih besar dari ini = bukan pil (tangan/tepi tray) -> diabaikan
+static const int A_SINGLE = 330;  // luas 1 pil (piksel). 0 = otomatis (median luas blob). Sampel switch ~303-355px.
+static const int OPEN_ITERS = 1;  // jumlah iterasi opening 3x3 untuk bersihkan noise / pisah sentuhan tipis
 static const int MAX_BLOBS = 256;
 
-struct CountParams {
+struct CountParams
+{
   bool fgLight;
   int delta;
   int bgWin;
   int minArea;
   int maxArea;
   int aSingle;
+  int openIters;
 };
 
 static int get_query_int(httpd_req_t *req, const char *key, int def)
 {
   char buf[128];
-  if (httpd_req_get_url_query_str(req, buf, sizeof(buf)) != ESP_OK) return def;
+  if (httpd_req_get_url_query_str(req, buf, sizeof(buf)) != ESP_OK)
+    return def;
   char val[16];
-  if (httpd_query_key_value(buf, key, val, sizeof(val)) != ESP_OK) return def;
+  if (httpd_query_key_value(buf, key, val, sizeof(val)) != ESP_OK)
+    return def;
   return atoi(val);
 }
 
@@ -129,20 +140,40 @@ static CountParams get_params(httpd_req_t *req)
   p.minArea = get_query_int(req, "min", MIN_AREA);
   p.maxArea = get_query_int(req, "max", MAX_AREA);
   p.aSingle = get_query_int(req, "as", A_SINGLE);
-  if (p.bgWin < 3) p.bgWin = 3;
-  if ((p.bgWin % 2) == 0) p.bgWin++; // harus ganjil
-  if (p.delta < 0) p.delta = 0;
-  if (p.minArea < 0) p.minArea = 0;
-  if (p.maxArea < p.minArea) p.maxArea = p.minArea;
-  if (p.aSingle < 0) p.aSingle = 0;
+  p.openIters = get_query_int(req, "open", OPEN_ITERS);
+  if (p.bgWin < 3)
+    p.bgWin = 3;
+  if ((p.bgWin % 2) == 0)
+    p.bgWin++; // harus ganjil
+  if (p.delta < 0)
+    p.delta = 0;
+  if (p.minArea < 0)
+    p.minArea = 0;
+  if (p.maxArea < p.minArea)
+    p.maxArea = p.minArea;
+  if (p.aSingle < 0)
+    p.aSingle = 0;
+  if (p.openIters < 0)
+    p.openIters = 0;
+  if (p.openIters > 3)
+    p.openIters = 3;
   return p;
 }
 
-struct Blob { uint32_t area; uint16_t cx, cy; };
+struct Blob
+{
+  uint32_t area;
+  uint16_t cx, cy;
+};
 
 static void *buf_alloc(size_t n)
 {
-  if (psramFound()) { void *p = ps_malloc(n); if (p) return p; }
+  if (psramFound())
+  {
+    void *p = ps_malloc(n);
+    if (p)
+      return p;
+  }
   return malloc(n);
 }
 
@@ -152,17 +183,21 @@ static int count_core(const uint8_t *gray, int w, int h, const CountParams &p,
 {
   const size_t total = (size_t)w * h;
   uint32_t *integ = (uint32_t *)buf_alloc((size_t)(w + 1) * (h + 1) * sizeof(uint32_t));
-  uint8_t  *mask  = (uint8_t *)buf_alloc(total);
-  uint8_t  *tmp   = (uint8_t *)buf_alloc(total);
+  uint8_t *mask = (uint8_t *)buf_alloc(total);
+  uint8_t *tmp = (uint8_t *)buf_alloc(total);
   uint32_t *stack = (uint32_t *)buf_alloc(total * sizeof(uint32_t));
   if (!integ || !mask || !tmp || !stack)
   {
-    free(integ); free(mask); free(tmp); free(stack);
+    free(integ);
+    free(mask);
+    free(tmp);
+    free(stack);
     return -1;
   }
 
   // 1) integral image untuk rata-rata latar lokal
-  for (int x = 0; x <= w; x++) integ[x] = 0;
+  for (int x = 0; x <= w; x++)
+    integ[x] = 0;
   for (int y = 0; y < h; y++)
   {
     uint32_t row = 0;
@@ -184,8 +219,7 @@ static int count_core(const uint8_t *gray, int w, int h, const CountParams &p,
     {
       int x1 = x - r < 0 ? 0 : x - r;
       int x2 = x + r >= w ? w - 1 : x + r;
-      uint32_t s = integ[(size_t)(y2 + 1) * (w + 1) + (x2 + 1)] - integ[(size_t)y1 * (w + 1) + (x2 + 1)]
-                 - integ[(size_t)(y2 + 1) * (w + 1) + x1] + integ[(size_t)y1 * (w + 1) + x1];
+      uint32_t s = integ[(size_t)(y2 + 1) * (w + 1) + (x2 + 1)] - integ[(size_t)y1 * (w + 1) + (x2 + 1)] - integ[(size_t)(y2 + 1) * (w + 1) + x1] + integ[(size_t)y1 * (w + 1) + x1];
       int mean = (int)(s / (uint32_t)((x2 - x1 + 1) * (y2 - y1 + 1)));
       int g = gray[(size_t)y * w + x];
       int diff = p.fgLight ? (g - mean) : (mean - g);
@@ -194,23 +228,36 @@ static int count_core(const uint8_t *gray, int w, int h, const CountParams &p,
   }
 
   // 3) opening 3x3 silang (erosi lalu dilasi): hapus bintik & pisahkan butir yang menempel tipis
-  for (int y = 0; y < h; y++)
-    for (int x = 0; x < w; x++)
-    {
-      size_t i = (size_t)y * w + x;
-      bool v = mask[i] && x > 0 && y > 0 && x < w - 1 && y < h - 1 &&
-               mask[i - 1] && mask[i + 1] && mask[i - w] && mask[i + w];
-      tmp[i] = v ? 1 : 0;
-    }
-  for (int y = 0; y < h; y++)
-    for (int x = 0; x < w; x++)
-    {
-      size_t i = (size_t)y * w + x;
-      bool v = tmp[i] || (x > 0 && tmp[i - 1]) || (x < w - 1 && tmp[i + 1]) ||
-               (y > 0 && tmp[i - w]) || (y < h - 1 && tmp[i + w]);
-      mask[i] = v ? 1 : 0;
-    }
-  if (maskOut) for (size_t i = 0; i < total; i++) maskOut[i] = mask[i] ? 255 : 0;
+  // Bisa diulang (openIters) lewat UI untuk kondisi noise/menempel.
+  for (int it = 0; it < p.openIters; it++)
+  {
+    // erosi
+    for (int y = 0; y < h; y++)
+      for (int x = 0; x < w; x++)
+      {
+        size_t i = (size_t)y * w + x;
+        if (x == 0 || y == 0 || x == w - 1 || y == h - 1)
+        {
+          tmp[i] = 0;
+          continue;
+        }
+        bool v = mask[i] && mask[i - 1] && mask[i + 1] && mask[i - w] && mask[i + w];
+        tmp[i] = v ? 1 : 0;
+      }
+    // dilasi
+    for (int y = 0; y < h; y++)
+      for (int x = 0; x < w; x++)
+      {
+        size_t i = (size_t)y * w + x;
+        bool v = tmp[i] ||
+                 (x > 0 && tmp[i - 1]) || (x < w - 1 && tmp[i + 1]) ||
+                 (y > 0 && tmp[i - w]) || (y < h - 1 && tmp[i + w]);
+        mask[i] = v ? 1 : 0;
+      }
+  }
+  if (maskOut)
+    for (size_t i = 0; i < total; i++)
+      maskOut[i] = mask[i] ? 255 : 0;
 
   // 4) connected components (4-tetangga), kumpulkan luas + centroid
   static Blob blobs[MAX_BLOBS];
@@ -219,7 +266,8 @@ static int count_core(const uint8_t *gray, int w, int h, const CountParams &p,
     for (int x = 0; x < w; x++)
     {
       size_t start = (size_t)y * w + x;
-      if (!mask[start]) continue;
+      if (!mask[start])
+        continue;
       uint32_t area = 0, sx = 0, sy = 0;
       int sp = 0;
       stack[sp++] = (uint32_t)start;
@@ -228,44 +276,114 @@ static int count_core(const uint8_t *gray, int w, int h, const CountParams &p,
       {
         uint32_t cur = stack[--sp];
         int cx = cur % w, cy = cur / w;
-        area++; sx += cx; sy += cy;
-        if (cx + 1 < w && mask[cur + 1]) { mask[cur + 1] = 0; stack[sp++] = cur + 1; }
-        if (cx > 0     && mask[cur - 1]) { mask[cur - 1] = 0; stack[sp++] = cur - 1; }
-        if (cy + 1 < h && mask[cur + w]) { mask[cur + w] = 0; stack[sp++] = cur + w; }
-        if (cy > 0     && mask[cur - w]) { mask[cur - w] = 0; stack[sp++] = cur - w; }
+        area++;
+        sx += cx;
+        sy += cy;
+        if (cx + 1 < w && mask[cur + 1])
+        {
+          mask[cur + 1] = 0;
+          stack[sp++] = cur + 1;
+        }
+        if (cx > 0 && mask[cur - 1])
+        {
+          mask[cur - 1] = 0;
+          stack[sp++] = cur - 1;
+        }
+        if (cy + 1 < h && mask[cur + w])
+        {
+          mask[cur + w] = 0;
+          stack[sp++] = cur + w;
+        }
+        if (cy > 0 && mask[cur - w])
+        {
+          mask[cur - w] = 0;
+          stack[sp++] = cur - w;
+        }
       }
-      if (area < (uint32_t)p.minArea || area > (uint32_t)p.maxArea) continue;
-      if (nb < MAX_BLOBS) { blobs[nb].area = area; blobs[nb].cx = sx / area; blobs[nb].cy = sy / area; nb++; }
+      if (area < (uint32_t)p.minArea || area > (uint32_t)p.maxArea)
+        continue;
+      if (nb < MAX_BLOBS)
+      {
+        blobs[nb].area = area;
+        blobs[nb].cx = (uint16_t)(sx / area);
+        blobs[nb].cy = (uint16_t)(sy / area);
+        nb++;
+      }
     }
 
   // 5) luas acuan 1 pil
+  // Mode otomatis (aSingle=0): pakai median blob "kecil" (sekitar 1 pil) agar blob nempel
+  // tidak menggeser referensi ke atas. Jika tidak ada pemisahan jelas, fallback ke median semua.
   int aRef = p.aSingle;
   if (aRef <= 0 && nb > 0)
   {
-    static uint32_t a[MAX_BLOBS];   // static: hemat stack task HTTP
-    for (int i = 0; i < nb; i++) a[i] = blobs[i].area;
-    for (int i = 1; i < nb; i++) { uint32_t v = a[i]; int j = i - 1; while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; } a[j + 1] = v; }
-    aRef = (int)a[nb / 2];
+    static uint32_t a[MAX_BLOBS]; // static: hemat stack task HTTP
+    int nSmall = 0;
+    uint32_t maxAreaSeen = 0;
+    for (int i = 0; i < nb; i++)
+    {
+      a[i] = blobs[i].area;
+      if (a[i] > maxAreaSeen)
+        maxAreaSeen = a[i];
+    }
+    // sort semua area
+    for (int i = 1; i < nb; i++)
+    {
+      uint32_t v = a[i];
+      int j = i - 1;
+      while (j >= 0 && a[j] > v)
+      {
+        a[j + 1] = a[j];
+        j--;
+      }
+      a[j + 1] = v;
+    }
+    uint32_t medAll = a[nb / 2];
+    // ambil kandidat "single pill": area tidak jauh lebih besar dari median, dan tidak outlier besar
+    uint32_t limit = medAll + (medAll / 2); // 1.5x median
+    if (maxAreaSeen > medAll * 2)
+    {
+      // ada indikasi blob gabungan; pakai median dari kelompok kecil saja
+      for (int i = 0; i < nb; i++)
+      {
+        if (a[i] <= limit)
+          nSmall++;
+      }
+    }
+    else
+    {
+      nSmall = nb; // ukuran relatif seragam
+    }
+    if (nSmall <= 0)
+      nSmall = nb;
+    aRef = (int)a[nSmall / 2];
   }
-  if (aRef < 1) aRef = 1;
+  if (aRef < 1)
+    aRef = 1;
+  Serial.printf("aRef=%d (as=%d)\n", aRef, p.aSingle);
 
   // 6) jumlah = sum round(area / aRef), minimal 1 per blob
   int count = 0;
-  int stored = 0;
   for (int i = 0; i < nb; i++)
   {
-    int n = (int)((blobs[i].area + aRef / 2) / aRef);
-    if (n < 1) n = 1;
+    int n = (int)((blobs[i].area + (uint32_t)aRef / 2) / (uint32_t)aRef);
+    if (n < 1)
+      n = 1;
     count += n;
     if (pts && i < maxPts)
     {
-      pts[i].x = blobs[i].cx; pts[i].y = blobs[i].cy; pts[i].n = (uint16_t)n;
-      stored++;
+      pts[i].x = blobs[i].cx;
+      pts[i].y = blobs[i].cy;
+      pts[i].n = (uint16_t)n;
     }
   }
-  if (nBlobsOut) *nBlobsOut = nb; // total blob terfilter (bukan hanya yang tersimpan ke pts)
+  if (nBlobsOut)
+    *nBlobsOut = nb; // total blob terfilter (bukan hanya yang tersimpan ke pts)
 
-  free(integ); free(mask); free(tmp); free(stack);
+  free(integ);
+  free(mask);
+  free(tmp);
+  free(stack);
   return count;
 }
 
@@ -275,12 +393,20 @@ static bool roi_rect(const camera_fb_t *fb, int *x0, int *y0, int *w, int *h)
   int X = ROI_X, Y = ROI_Y;
   int W = (ROI_W > 0) ? ROI_W : ((int)fb->width - X);
   int H = (ROI_H > 0) ? ROI_H : ((int)fb->height - Y);
-  if (X < 0) X = 0;
-  if (Y < 0) Y = 0;
-  if (X + W > (int)fb->width) W = (int)fb->width - X;
-  if (Y + H > (int)fb->height) H = (int)fb->height - Y;
-  if (W <= 0 || H <= 0) return false;
-  *x0 = X; *y0 = Y; *w = W; *h = H;
+  if (X < 0)
+    X = 0;
+  if (Y < 0)
+    Y = 0;
+  if (X + W > (int)fb->width)
+    W = (int)fb->width - X;
+  if (Y + H > (int)fb->height)
+    H = (int)fb->height - Y;
+  if (W <= 0 || H <= 0)
+    return false;
+  *x0 = X;
+  *y0 = Y;
+  *w = W;
+  *h = H;
   return true;
 }
 
@@ -289,8 +415,10 @@ static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts, const CountPa
                        int *nBlobs = NULL, uint8_t *maskOut = NULL)
 {
   int x0, y0, w, h;
-  if (nBlobs) *nBlobs = 0;
-  if (!roi_rect(fb, &x0, &y0, &w, &h)) return -1;
+  if (nBlobs)
+    *nBlobs = 0;
+  if (!roi_rect(fb, &x0, &y0, &w, &h))
+    return -1;
 
   uint8_t *gray = (uint8_t *)buf_alloc((size_t)w * h);
   if (!gray)
@@ -316,62 +444,250 @@ static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts, const CountPa
     pts[i].x += x0;
     pts[i].y += y0;
   }
-  if (nBlobs) *nBlobs = nb;
-  Serial.printf("count=%d (blob=%d, fg=%d, delta=%d, bg=%d, min=%d, max=%d, as=%d)\n",
-                count, nb, p.fgLight ? 1 : 0, p.delta, p.bgWin, p.minArea, p.maxArea, p.aSingle);
+  if (nBlobs)
+    *nBlobs = nb;
+  Serial.printf("count=%d (blob=%d, fg=%d, delta=%d, bg=%d, min=%d, max=%d, as=%d, open=%d)\n",
+                count, nb, p.fgLight ? 1 : 0, p.delta, p.bgWin, p.minArea, p.maxArea, p.aSingle, p.openIters);
   return count;
 }
 
 // Halaman web sederhana untuk menampilkan stream
 static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
-<html>
+<html lang="id">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ESP32-S3 CAM</title>
   <style>
-    body { font-family: Arial, sans-serif; background: #111; color: #eee; margin: 0; padding: 24px; text-align: center; }
-    h1 { margin: 0 0 16px; font-size: 24px; }
-    .card { display: inline-block; background: #1c1c1c; padding: 16px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.4); max-width: 100%; }
-    .frame { position: relative; display: inline-block; line-height: 0; }
-    img { max-width: 100%; height: auto; border-radius: 6px; background: #000; display: block; min-width: 320px; min-height: 240px; }
-    /* ROI overlay: sesuaikan dengan ROI_X/Y/W/H di firmware (frame 160x120). */
-    .roi { position: absolute; left: 5%; top: 6.6667%; width: 90%; height: 86.6667%; border: 2px solid #00ff5a; box-sizing: border-box; pointer-events: none; }
-    .roi-label { position: absolute; left: 4px; top: 2px; color: #00ff5a; font-size: 12px; line-height: 1; }
-    .actions { margin-top: 12px; }
-    button, a.btn { display: inline-block; margin: 4px; padding: 10px 16px; border: 0; border-radius: 6px; background: #2d7dff; color: #fff; text-decoration: none; cursor: pointer; font-size: 14px; }
-    button:hover, a.btn:hover { background: #1f66d1; }
-    .result { margin-top: 12px; font-size: 18px; }
-    .result strong { font-size: 28px; color: #00ff5a; }
-    .note { margin-top: 12px; color: #aaa; font-size: 13px; }
+    :root {
+      --bg: #111315;
+      --surface: #181b1f;
+      --surface-2: #1e2227;
+      --border: rgba(255, 255, 255, 0.08);
+      --text: #f2f3f5;
+      --text-secondary: #b7bdc6;
+      --text-muted: #8a919a;
+      --accent: #7fb06a;
+      --accent-ink: #121612;
+      --focus: #c7d7bf;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+      font-size: 14px;
+      line-height: 1.4;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .page {
+      width: 100%;
+      max-width: 720px;
+      margin: 0 auto;
+    }
+    h1 {
+      margin: 0 0 16px;
+      font-size: 24px;
+      line-height: 1.2;
+      font-weight: 500;
+      letter-spacing: 0;
+      color: var(--text);
+    }
+    .card {
+      width: 100%;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 16px;
+    }
+    .frame {
+      position: relative;
+      width: 100%;
+      line-height: 0;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #0b0c0d;
+      border: 1px solid var(--border);
+    }
+    img {
+      display: block;
+      width: 100%;
+      max-width: 100%;
+      height: auto;
+      aspect-ratio: 4 / 3;
+      object-fit: contain;
+      background: #0b0c0d;
+    }
+    /* ROI overlay: sesuaikan dengan ROI_X/Y/W/H di firmware (frame QVGA 320x240).
+       ROI_X=54, ROI_Y=16, ROI_W=236, ROI_H=216 => left=16.875% top=6.6667% width=73.75% height=90% */
+    .roi {
+      position: absolute;
+      left: 16.875%;
+      top: 6.6667%;
+      width: 73.75%;
+      height: 90%;
+      border: 1px solid rgba(127, 176, 106, 0.9);
+      box-sizing: border-box;
+      pointer-events: none;
+    }
+    .roi-label {
+      position: absolute;
+      left: 4px;
+      top: 4px;
+      padding: 2px 4px;
+      color: #dbe8d5;
+      background: rgba(17, 19, 21, 0.72);
+      font-size: 11px;
+      line-height: 1.2;
+      font-weight: 500;
+      letter-spacing: 0;
+      border-radius: 4px;
+    }
+    .actions {
+      margin-top: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .actions.controls {
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+    button,
+    a.btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 40px;
+      padding: 8px 12px;
+      border: 1px solid transparent;
+      border-radius: 10px;
+      background: var(--surface-2);
+      color: var(--text);
+      font: inherit;
+      font-size: 14px;
+      line-height: 1.2;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    button:hover,
+    a.btn:hover {
+      background: #252a30;
+      border-color: rgba(255, 255, 255, 0.12);
+    }
+    button:focus-visible,
+    a.btn:focus-visible,
+    input:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+    #countBtn {
+      background: #e7e9ec;
+      color: #16181b;
+      border-color: #e7e9ec;
+    }
+    #countBtn:hover {
+      background: #d9dde2;
+      border-color: #d9dde2;
+    }
+    label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 40px;
+      padding: 4px 0;
+      color: var(--text-secondary);
+      font-size: 13px;
+      line-height: 1.2;
+    }
+    input[type="number"] {
+      width: 72px;
+      min-height: 36px;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #121417;
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+      line-height: 1.2;
+      font-variant-numeric: tabular-nums;
+    }
+    input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      margin: 0;
+      accent-color: var(--accent);
+    }
+    #delta, #as, #minA { width: 72px; }
+    #maxA { width: 80px; }
+    #bg { width: 64px; }
+    #openN, #frames { width: 56px; }
+    .result {
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      font-size: 14px;
+      line-height: 1.4;
+      color: var(--text-secondary);
+    }
+    .result strong {
+      display: inline-block;
+      min-width: 24px;
+      margin-left: 4px;
+      font-size: 28px;
+      line-height: 1.1;
+      font-weight: 500;
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+    }
+    .note {
+      margin-top: 8px;
+      color: var(--text-muted);
+      font-size: 12px;
+      line-height: 1.5;
+      max-width: 60ch;
+    }
+    @media (min-width: 720px) {
+      body { padding: 24px; }
+      .card { padding: 20px; }
+      h1 { margin-bottom: 20px; }
+    }
   </style>
 </head>
 <body>
-  <h1>ESP32-S3 Camera</h1>
-  <div class="card">
-    <div class="frame">
-      <img id="stream" src="" alt="Camera stream">
-      <div class="roi"><span class="roi-label">ROI</span></div>
+  <div class="page">
+    <h1>ESP32-S3 Camera</h1>
+    <div class="card">
+      <div class="frame">
+        <img id="stream" src="" alt="Camera stream">
+        <div class="roi"><span class="roi-label">ROI</span></div>
+      </div>
+      <div class="actions">
+        <button id="refreshBtn" type="button">Refresh Stream</button>
+        <a class="btn" href="/jpg" target="_blank">Ambil Foto (JPG)</a>
+        <button id="countBtn" type="button">Hitung</button>
+        <a class="btn" id="debugLink" href="/debug?fg=0" target="_blank">Debug (dot)</a>
+        <a class="btn" id="maskLink" href="/mask?fg=0" target="_blank">Mask</a>
+      </div>
+      <div class="actions controls">
+        <label><input type="checkbox" id="fg"> fg terang</label>
+        <label>delta <input id="delta" type="number" value="12"></label>
+        <label>as <input id="as" type="number" value="330" title="Luas 1 pil (px). 0 = otomatis (median luas blob)"></label>
+        <button id="asAutoBtn" type="button">AS Auto</button>
+        <label>min <input id="minA" type="number" value="100"></label>
+        <label>max <input id="maxA" type="number" value="2500"></label>
+        <label>bg <input id="bg" type="number" value="31"></label>
+        <label>open <input id="openN" type="number" value="1" min="0" max="3"></label>
+        <label>frames <input id="frames" type="number" value="3" min="1" max="7"></label>
+      </div>
+      <div class="result">Jumlah pil: <strong id="count">-</strong></div>
+      <div class="note">Garis hijau = area ROI hitung pil. Jika gambar tidak muncul, pastikan mapping pin kamera sesuai modul.</div>
     </div>
-    <div class="actions">
-      <button id="refreshBtn">Refresh Stream</button>
-      <a class="btn" href="/jpg" target="_blank">Ambil Foto (JPG)</a>
-      <button id="countBtn">Hitung</button>
-      <a class="btn" id="debugLink" href="/debug?fg=0" target="_blank">Debug (dot)</a>
-      <a class="btn" id="maskLink" href="/mask?fg=0" target="_blank">Mask</a>
-    </div>
-    <div class="actions">
-      <label><input type="checkbox" id="fg"> fg terang</label>
-      <label>delta <input id="delta" type="number" value="12" style="width:56px"></label>
-      <label>as <input id="as" type="number" value="110" style="width:56px"></label>
-      <label>min <input id="minA" type="number" value="50" style="width:56px"></label>
-      <label>max <input id="maxA" type="number" value="8000" style="width:64px"></label>
-      <label>bg <input id="bg" type="number" value="41" style="width:48px"></label>
-      <label>frames <input id="frames" type="number" value="3" min="1" max="7" style="width:48px"></label>
-    </div>
-    <div class="result">Jumlah pil: <strong id="count">-</strong></div>
-    <div class="note">Garis hijau = area ROI hitung pil. Jika gambar tidak muncul, pastikan mapping pin kamera sesuai modul.</div>
   </div>
   <script>
     // Stream dijalankan di port 81 agar halaman utama tetap responsif.
@@ -386,6 +702,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       p.set('min', document.getElementById('minA').value);
       p.set('max', document.getElementById('maxA').value);
       p.set('bg', document.getElementById('bg').value);
+      p.set('open', document.getElementById('openN').value);
       p.set('frames', document.getElementById('frames').value);
       return p.toString();
     }
@@ -395,7 +712,11 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       document.getElementById('maskLink').href = '/mask?' + qs;
     }
     document.getElementById('refreshBtn').addEventListener('click', function () { img.src = streamUrl + '?ts=' + Date.now(); });
-    ['fg','delta','as','minA','maxA','bg','frames'].forEach(id => document.getElementById(id).addEventListener('change', syncLinks));
+    document.getElementById('asAutoBtn').addEventListener('click', function () {
+      document.getElementById('as').value = '0';
+      syncLinks();
+    });
+    ['fg','delta','as','minA','maxA','bg','openN','frames'].forEach(id => document.getElementById(id).addEventListener('change', syncLinks));
     syncLinks();
     document.getElementById('countBtn').addEventListener('click', async function () {
       const el = document.getElementById('count');
@@ -445,7 +766,16 @@ static esp_err_t jpg_handler(httpd_req_t *req)
 
 static int median_int(int *v, int n)
 {
-  for (int i = 1; i < n; i++) { int x = v[i], j = i - 1; while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; } v[j + 1] = x; }
+  for (int i = 1; i < n; i++)
+  {
+    int x = v[i], j = i - 1;
+    while (j >= 0 && v[j] > x)
+    {
+      v[j + 1] = v[j];
+      j--;
+    }
+    v[j + 1] = x;
+  }
   return v[n / 2];
 }
 
@@ -453,8 +783,10 @@ static esp_err_t count_handler(httpd_req_t *req)
 {
   CountParams p = get_params(req);
   int frames = get_query_int(req, "frames", 1);
-  if (frames < 1) frames = 1;
-  if (frames > 7) frames = 7;
+  if (frames < 1)
+    frames = 1;
+  if (frames > 7)
+    frames = 7;
 
   int vals[7];
   int got = 0;
@@ -468,8 +800,10 @@ static esp_err_t count_handler(httpd_req_t *req)
     }
     int n = count_pills(fb, NULL, 0, p);
     esp_camera_fb_return(fb);
-    if (n >= 0) vals[got++] = n;
-    if (frames > 1) vTaskDelay(pdMS_TO_TICKS(60)); // jeda kecil antar frame
+    if (n >= 0)
+      vals[got++] = n;
+    if (frames > 1)
+      vTaskDelay(pdMS_TO_TICKS(60)); // jeda kecil antar frame
   }
 
   int result = (got > 0) ? median_int(vals, got) : -1;
@@ -747,15 +1081,15 @@ static bool initCamera()
     // Preset ringan: prioritas bandwidth/CPU rendah dan stream lebih lancar.
     // Urutan resolusi (ringan -> berat): QQVGA(160x120) < QVGA(320x240) < VGA(640x480)
     config.frame_size = FRAMESIZE_QVGA; // 320x240. Nilai asli: FRAMESIZE_QQVGA (160x120).
-    config.jpeg_quality = 12;            // kualitas konversi JPEG (frame2jpg), 0-63 lebih kecil = lebih bagus
-    config.fb_count = 1;                 // 1 buffer = lebih hemat RAM; ubah ke 2 jika ingin lebih smooth
+    config.jpeg_quality = 12;           // kualitas konversi JPEG (frame2jpg), 0-63 lebih kecil = lebih bagus
+    config.fb_count = 1;                // 1 buffer = lebih hemat RAM; ubah ke 2 jika ingin lebih smooth
     config.fb_location = CAMERA_FB_IN_PSRAM;
     config.grab_mode = CAMERA_GRAB_LATEST;
   }
   else
   {
     config.frame_size = FRAMESIZE_QVGA; // 320x240. Nilai asli: FRAMESIZE_QQVGA (160x120).
-    config.jpeg_quality = 20;            // kompresi lebih tinggi agar lebih ringan
+    config.jpeg_quality = 20;           // kompresi lebih tinggi agar lebih ringan
     config.fb_count = 1;
     config.fb_location = CAMERA_FB_IN_DRAM;
     config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
@@ -772,9 +1106,9 @@ static bool initCamera()
   if (s)
   {
     // Penyesuaian awal yang umum; bisa diubah sesuai kebutuhan
-    s->set_brightness(s, 0);  // -2 to 2
-    s->set_contrast(s, 0);    // -2 to 2
-    s->set_saturation(s, -1); // sedikit turun agar ukuran JPEG cenderung lebih kecil
+    s->set_brightness(s, 0);     // -2 to 2
+    s->set_contrast(s, 0);       // -2 to 2
+    s->set_saturation(s, -1);    // sedikit turun agar ukuran JPEG cenderung lebih kecil
     s->set_special_effect(s, 0); // 0 = no effect
     s->set_whitebal(s, 1);
     s->set_awb_gain(s, 1);
@@ -783,17 +1117,20 @@ static bool initCamera()
     s->set_aec2(s, 1);
     s->set_ae_level(s, 0);
     s->set_gain_ctrl(s, 1);
-    s->set_lenc(s, 1);  // lens correction
-    s->set_bpc(s, 0);   // black pixel correction (matikan untuk lebih ringan)
-    s->set_wpc(s, 1);   // white pixel correction
+    s->set_lenc(s, 1); // lens correction
+    s->set_bpc(s, 0);  // black pixel correction (matikan untuk lebih ringan)
+    s->set_wpc(s, 1);  // white pixel correction
     s->set_raw_gma(s, 1);
-    s->set_dcw(s, 1);   // downsize enable (berguna saat resolusi kecil)
+    s->set_dcw(s, 1); // downsize enable (berguna saat resolusi kecil)
 #if LOCK_CAMERA
-    // Kunci eksposur/gain/white-balance supaya kontras pil stabil antar-frame. Sesuaikan nilai dengan pencahayaan Anda.
+    // Kunci eksposur/gain/white-balance supaya kontras pil stabil antar-frame.
+    // Penting: jangan pakai angka tebakan; setel sambil lihat /jpg atau /mask sampai latar stabil.
+    // Kunci semua bersama-sama (exposure, aec2, gain, WB/AWB) agar kontras tidak berubah antar-frame.
     s->set_exposure_ctrl(s, 0);
-    s->set_aec_value(s, 300);   // 0-1200
+    s->set_aec2(s, 0);
+    s->set_aec_value(s, 300); // 0-1200 (contoh awal, harus dikalibrasi)
     s->set_gain_ctrl(s, 0);
-    s->set_agc_gain(s, 5);      // 0-30
+    s->set_agc_gain(s, 5); // 0-30 (contoh awal, harus dikalibrasi)
     s->set_whitebal(s, 0);
     s->set_awb_gain(s, 0);
 #endif
