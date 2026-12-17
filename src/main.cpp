@@ -61,7 +61,26 @@ static inline uint8_t pixel_gray(const camera_fb_t *fb, size_t x, size_t y)
   return (uint8_t)((r * 30 + g * 59 + b * 11) / 100);
 }
 
-static int count_pills(const camera_fb_t *fb)
+struct Pt { uint16_t x; uint16_t y; };
+
+static void draw_dot(camera_fb_t *fb, int x, int y)
+{
+  // Dot merah 5x5 di buffer RGB565.
+  for (int dy = -2; dy <= 2; dy++)
+  {
+    for (int dx = -2; dx <= 2; dx++)
+    {
+      int px = x + dx;
+      int py = y + dy;
+      if (px < 0 || py < 0 || px >= (int)fb->width || py >= (int)fb->height) continue;
+      size_t i = ((size_t)py * fb->width + px) * 2;
+      fb->buf[i] = 0xF8;     // RGB565 red (max)
+      fb->buf[i + 1] = 0x00;
+    }
+  }
+}
+
+static int count_pills(const camera_fb_t *fb, Pt *pts, int maxPts)
 {
   int x0 = ROI_X;
   int y0 = ROI_Y;
@@ -98,6 +117,8 @@ static int count_pills(const camera_fb_t *fb)
 
       // Flood-fill (4-neighborhood) untuk hitung luas blob.
       int area = 0;
+      int sumX = 0;
+      int sumY = 0;
       int sp = 0;
       stack[sp++] = idx;
       vis[idx >> 3] |= (1 << (idx & 7));
@@ -107,6 +128,8 @@ static int count_pills(const camera_fb_t *fb)
         area++;
         int cx = cur % w;
         int cy = cur / w;
+        sumX += cx;
+        sumY += cy;
         const int dx[4] = {1, -1, 0, 0};
         const int dy[4] = {0, 0, 1, -1};
         for (int k = 0; k < 4; k++)
@@ -126,6 +149,13 @@ static int count_pills(const camera_fb_t *fb)
 
       if (area >= MIN_AREA && area <= MAX_AREA)
       {
+        int cxp = x0 + (sumX / area);
+        int cyp = y0 + (sumY / area);
+        if (pts && count < maxPts)
+        {
+          pts[count].x = (uint16_t)cxp;
+          pts[count].y = (uint16_t)cyp;
+        }
         count++;
         Serial.printf("blob: area=%d start=(%d,%d)\n", area, x0 + x, y0 + y);
       }
@@ -179,6 +209,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <button id="refreshBtn">Refresh Stream</button>
       <a class="btn" href="/jpg" target="_blank">Ambil Foto (JPG)</a>
       <button id="countBtn">Hitung</button>
+      <a class="btn" href="/debug" target="_blank">Debug (dot)</a>
     </div>
     <div class="result">Jumlah pil: <strong id="count">-</strong></div>
     <div class="note">Garis hijau = area ROI hitung pil. Jika gambar tidak muncul, pastikan mapping pin kamera sesuai modul.</div>
@@ -250,7 +281,7 @@ static esp_err_t count_handler(httpd_req_t *req)
     return ESP_FAIL;
   }
 
-  int n = count_pills(fb);
+  int n = count_pills(fb, NULL, 0);
   esp_camera_fb_return(fb);
 
   char buf[16];
@@ -260,6 +291,45 @@ static esp_err_t count_handler(httpd_req_t *req)
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t debug_handler(httpd_req_t *req)
+{
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb)
+  {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  Pt pts[100];
+  int n = count_pills(fb, pts, 100);
+  int drawN = n < 100 ? n : 100;
+  for (int i = 0; i < drawN; i++)
+  {
+    draw_dot(fb, pts[i].x, pts[i].y);
+  }
+
+  uint8_t *jpg_buf = NULL;
+  size_t jpg_len = 0;
+  bool converted = frame2jpg(fb, 12, &jpg_buf, &jpg_len);
+  esp_camera_fb_return(fb);
+  if (!converted)
+  {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  char disp[48];
+  snprintf(disp, sizeof(disp), "inline; filename=debug-%d.jpg", n);
+  httpd_resp_set_type(req, "image/jpeg");
+  httpd_resp_set_hdr(req, "Content-Disposition", disp);
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+  esp_err_t res = httpd_resp_send(req, (const char *)jpg_buf, jpg_len);
+  free(jpg_buf);
+  return res;
 }
 
 static esp_err_t stream_handler(httpd_req_t *req)
@@ -353,6 +423,12 @@ static void startCameraServer()
       .handler = count_handler,
       .user_ctx = NULL};
 
+  httpd_uri_t debug_uri = {
+      .uri = "/debug",
+      .method = HTTP_GET,
+      .handler = debug_handler,
+      .user_ctx = NULL};
+
   httpd_uri_t stream_uri = {
       .uri = "/stream",
       .method = HTTP_GET,
@@ -365,6 +441,7 @@ static void startCameraServer()
     httpd_register_uri_handler(camera_httpd, &index_uri);
     httpd_register_uri_handler(camera_httpd, &jpg_uri);
     httpd_register_uri_handler(camera_httpd, &count_uri);
+    httpd_register_uri_handler(camera_httpd, &debug_uri);
   }
   else
   {
@@ -528,6 +605,9 @@ void setup()
   Serial.print("Hitung pil: http://");
   Serial.print(WiFi.localIP());
   Serial.println("/count");
+  Serial.print("Debug (dot): http://");
+  Serial.print(WiFi.localIP());
+  Serial.println("/debug");
 }
 
 void loop()
