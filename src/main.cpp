@@ -458,45 +458,34 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ESP32-S3 CAM</title>
+  <title>Penghitung Pil</title>
   <style>
     :root {
-      --bg: #111315;
-      --surface: #181b1f;
-      --surface-2: #1e2227;
-      --border: rgba(255, 255, 255, 0.08);
-      --text: #f2f3f5;
-      --text-secondary: #b7bdc6;
-      --text-muted: #8a919a;
-      --accent: #7fb06a;
-      --accent-ink: #121612;
-      --focus: #c7d7bf;
+      --bg: #111111;
+      --surface: #191919;
+      --surface-2: #1f1f1f;
+      --border: rgba(255,255,255,0.08);
+      --text: #f2f2f2;
+      --text-2: #b5b5b5;
+      --text-3: #7a7a7a;
+      --accent: #6bbf7a;
+      --accent-soft: rgba(107,191,122,0.14);
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       padding: 16px;
-      font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
-      font-size: 14px;
-      line-height: 1.4;
       background: var(--bg);
       color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.4;
     }
-    .page {
-      width: 100%;
-      max-width: 720px;
-      margin: 0 auto;
-    }
-    h1 {
-      margin: 0 0 16px;
-      font-size: 24px;
-      line-height: 1.2;
-      font-weight: 500;
-      letter-spacing: 0;
-      color: var(--text);
-    }
+    .wrap { max-width: 560px; margin: 0 auto; }
+    .header { margin-bottom: 16px; }
+    .eyebrow { margin: 0 0 4px; font-size: 12px; color: var(--text-3); letter-spacing: 0.02em; }
+    h1 { margin: 0; font-size: 20px; font-weight: 500; color: var(--text); }
     .card {
-      width: 100%;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 16px;
@@ -508,185 +497,195 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
       line-height: 0;
       border-radius: 10px;
       overflow: hidden;
-      background: #0b0c0d;
-      border: 1px solid var(--border);
+      background: #000;
     }
-    img {
+    .frame img {
       display: block;
       width: 100%;
-      max-width: 100%;
       height: auto;
       aspect-ratio: 4 / 3;
       object-fit: contain;
-      background: #0b0c0d;
+      background: #000;
     }
-    /* ROI overlay: sesuaikan dengan ROI_X/Y/W/H di firmware (frame QVGA 320x240).
-       ROI_X=54, ROI_Y=16, ROI_W=236, ROI_H=216 => left=16.875% top=6.6667% width=73.75% height=90% */
+    /* ROI overlay: sesuaikan dengan ROI_X/Y/W/H di firmware (frame 320x240). */
     .roi {
       position: absolute;
-      left: 16.875%;
-      top: 6.6667%;
-      width: 73.75%;
-      height: 90%;
-      border: 1px solid rgba(127, 176, 106, 0.9);
+      left: 5%; top: 6.6667%; width: 90%; height: 86.6667%;
+      border: 1px solid rgba(107,191,122,0.85);
       box-sizing: border-box;
       pointer-events: none;
     }
     .roi-label {
       position: absolute;
-      left: 4px;
-      top: 4px;
-      padding: 2px 4px;
-      color: #dbe8d5;
-      background: rgba(17, 19, 21, 0.72);
+      left: 6px; top: 4px;
+      padding: 2px 6px;
       font-size: 11px;
       line-height: 1.2;
-      font-weight: 500;
-      letter-spacing: 0;
+      color: #d7f0dc;
+      background: rgba(17,17,17,0.55);
       border-radius: 4px;
     }
-    .actions {
-      margin-top: 16px;
+    .readout {
       display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
       align-items: center;
-    }
-    .actions.controls {
-      padding-top: 16px;
-      border-top: 1px solid var(--border);
-    }
-    button,
-    a.btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 40px;
-      padding: 8px 12px;
-      border: 1px solid transparent;
-      border-radius: 10px;
-      background: var(--surface-2);
-      color: var(--text);
-      font: inherit;
-      font-size: 14px;
-      line-height: 1.2;
-      text-decoration: none;
-      cursor: pointer;
-      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-    }
-    button:hover,
-    a.btn:hover {
-      background: #252a30;
-      border-color: rgba(255, 255, 255, 0.12);
-    }
-    button:focus-visible,
-    a.btn:focus-visible,
-    input:focus-visible {
-      outline: 2px solid var(--focus);
-      outline-offset: 2px;
-    }
-    #countBtn {
-      background: #e7e9ec;
-      color: #16181b;
-      border-color: #e7e9ec;
-    }
-    #countBtn:hover {
-      background: #d9dde2;
-      border-color: #d9dde2;
-    }
-    label {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      min-height: 40px;
-      padding: 4px 0;
-      color: var(--text-secondary);
-      font-size: 13px;
-      line-height: 1.2;
-    }
-    input[type="number"] {
-      width: 72px;
-      min-height: 36px;
-      padding: 6px 8px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: #121417;
-      color: var(--text);
-      font: inherit;
-      font-size: 13px;
-      line-height: 1.2;
-      font-variant-numeric: tabular-nums;
-    }
-    input[type="checkbox"] {
-      width: 16px;
-      height: 16px;
-      margin: 0;
-      accent-color: var(--accent);
-    }
-    #delta, #as, #minA { width: 72px; }
-    #maxA { width: 80px; }
-    #bg { width: 64px; }
-    #openN, #frames { width: 56px; }
-    .result {
+      justify-content: space-between;
+      gap: 16px;
       margin-top: 16px;
-      padding-top: 16px;
-      border-top: 1px solid var(--border);
-      font-size: 14px;
-      line-height: 1.4;
-      color: var(--text-secondary);
+      padding: 12px 0;
+      border-bottom: 1px solid var(--border);
     }
-    .result strong {
-      display: inline-block;
-      min-width: 24px;
-      margin-left: 4px;
-      font-size: 28px;
-      line-height: 1.1;
+    .readout-label { margin: 0; font-size: 13px; color: var(--text-2); }
+    .readout-value {
+      margin: 4px 0 0;
+      font-size: 36px;
+      line-height: 1;
       font-weight: 500;
       color: var(--accent);
       font-variant-numeric: tabular-nums;
     }
-    .note {
-      margin-top: 8px;
-      color: var(--text-muted);
-      font-size: 12px;
-      line-height: 1.5;
-      max-width: 60ch;
+    .readout-meta { margin: 4px 0 0; font-size: 12px; color: var(--text-3); }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 10px 16px;
+      border: 1px solid transparent;
+      border-radius: 10px;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
     }
-    @media (min-width: 720px) {
-      body { padding: 24px; }
-      .card { padding: 20px; }
-      h1 { margin-bottom: 20px; }
+    .btn:focus-visible, .field input:focus-visible {
+      outline: 2px solid rgba(107,191,122,0.7);
+      outline-offset: 2px;
+    }
+    .btn-primary {
+      min-width: 112px;
+      background: #f2f2f2;
+      color: #111111;
+    }
+    .btn-primary:hover { background: #e2e2e2; }
+    .btn-secondary {
+      background: transparent;
+      color: var(--text-2);
+      border-color: var(--border);
+    }
+    .btn-secondary:hover { background: var(--surface-2); color: var(--text); }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 16px;
+    }
+    .actions .btn { flex: 1 1 120px; }
+    .params { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+    .params-title { margin: 0 0 12px; font-size: 12px; color: var(--text-3); }
+    .param-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .field label { font-size: 12px; color: var(--text-2); }
+    .hint { color: var(--text-3); font-weight: 400; }
+    .field input[type="number"] {
+      width: 100%;
+      min-height: 40px;
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #141414;
+      color: var(--text);
+      font: inherit;
+      font-size: 14px;
+    }
+    .field-check {
+      flex-direction: row;
+      align-items: center;
+      gap: 8px;
+      min-height: 40px;
+      padding: 8px 0;
+      grid-column: 1 / -1;
+    }
+    .field-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+    .field-check label { font-size: 13px; color: var(--text); }
+    .note { margin: 16px 0 0; font-size: 12px; color: var(--text-3); }
+    @media (max-width: 420px) {
+      body { padding: 12px; }
+      .card { padding: 12px; }
+      .readout { align-items: flex-start; }
+      .readout-value { font-size: 32px; }
+      .actions .btn { flex-basis: calc(50% - 4px); }
     }
   </style>
 </head>
 <body>
-  <div class="page">
-    <h1>ESP32-S3 Camera</h1>
+  <div class="wrap">
+    <div class="header">
+      <p class="eyebrow">ESP32-S3 · Kamera tray</p>
+      <h1>Penghitung pil</h1>
+    </div>
     <div class="card">
       <div class="frame">
-        <img id="stream" src="" alt="Camera stream">
+        <img id="stream" src="" alt="Tampilan kamera">
         <div class="roi"><span class="roi-label">ROI</span></div>
       </div>
+
+      <div class="readout">
+        <div>
+          <p class="readout-label">Jumlah pil</p>
+          <p class="readout-value" id="count">-</p>
+          <p class="readout-meta">Hasil median dari frame yang dipilih</p>
+        </div>
+        <button id="countBtn" class="btn btn-primary" type="button">Hitung</button>
+      </div>
+
       <div class="actions">
-        <button id="refreshBtn" type="button">Refresh Stream</button>
-        <a class="btn" href="/jpg" target="_blank">Ambil Foto (JPG)</a>
-        <button id="countBtn" type="button">Hitung</button>
-        <a class="btn" id="debugLink" href="/debug?fg=0" target="_blank">Debug (dot)</a>
-        <a class="btn" id="maskLink" href="/mask?fg=0" target="_blank">Mask</a>
+        <button id="refreshBtn" class="btn btn-secondary" type="button">Muat ulang</button>
+        <a class="btn btn-secondary" href="/jpg" target="_blank">Ambil foto</a>
+        <a class="btn btn-secondary" id="debugLink" href="/debug?fg=0" target="_blank">Debug</a>
+        <a class="btn btn-secondary" id="maskLink" href="/mask?fg=0" target="_blank">Mask</a>
       </div>
-      <div class="actions controls">
-        <label><input type="checkbox" id="fg"> fg terang</label>
-        <label>delta <input id="delta" type="number" value="12"></label>
-        <label>as <input id="as" type="number" value="330" title="Luas 1 pil (px). 0 = otomatis (median luas blob)"></label>
-        <button id="asAutoBtn" type="button">AS Auto</button>
-        <label>min <input id="minA" type="number" value="100"></label>
-        <label>max <input id="maxA" type="number" value="2500"></label>
-        <label>bg <input id="bg" type="number" value="31"></label>
-        <label>open <input id="openN" type="number" value="1" min="0" max="3"></label>
-        <label>frames <input id="frames" type="number" value="3" min="1" max="7"></label>
+
+      <div class="params">
+        <p class="params-title">Parameter</p>
+        <div class="param-grid">
+          <div class="field field-check">
+            <input type="checkbox" id="fg">
+            <label for="fg">FG_LIGHT <span class="hint">objek lebih terang</span></label>
+          </div>
+          <div class="field">
+            <label for="delta">DELTA <span class="hint">selisih ambang</span></label>
+            <input id="delta" type="number" value="12">
+          </div>
+          <div class="field">
+            <label for="as">A_SINGLE <span class="hint">luas 1 pil</span></label>
+            <input id="as" type="number" value="110">
+          </div>
+          <div class="field">
+            <label for="minA">MIN_AREA <span class="hint">abaikan blob kecil</span></label>
+            <input id="minA" type="number" value="50">
+          </div>
+          <div class="field">
+            <label for="maxA">MAX_AREA <span class="hint">abaikan blob besar</span></label>
+            <input id="maxA" type="number" value="8000">
+          </div>
+          <div class="field">
+            <label for="bg">BG_WIN <span class="hint">jendela latar</span></label>
+            <input id="bg" type="number" value="41">
+          </div>
+          <div class="field">
+            <label for="frames">frames <span class="hint">median N frame</span></label>
+            <input id="frames" type="number" value="3" min="1" max="7">
+          </div>
+        </div>
       </div>
-      <div class="result">Jumlah pil: <strong id="count">-</strong></div>
-      <div class="note">Garis hijau = area ROI hitung pil. Jika gambar tidak muncul, pastikan mapping pin kamera sesuai modul.</div>
+
+      <p class="note">Kotak hijau adalah ROI. Jika gambar tidak muncul, periksa mapping pin kamera.</p>
     </div>
   </div>
   <script>
